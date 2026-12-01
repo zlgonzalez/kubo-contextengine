@@ -15,7 +15,7 @@ class AclSyncManager:
         self._on_acl_change = on_acl_change
 
     def set_item_acl(self, source_id: str, source_item_id: str, allowed_principals: list[str]) -> bool:
-        """Update acl.item_acl and propagate to vertices, property_provenance, edges, aliases, and SAME_AS."""
+        """Update acl.item_acl and propagate scoped by (source_id, source_item_id); callback runs outside lock."""
         normalized = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         key = (source_id, source_item_id)
         with self.store.lock:
@@ -28,10 +28,13 @@ class AclSyncManager:
                     if v.get("source_id") == source_id and v.get("source_item_id") == source_item_id:
                         v["allowed_principals"] = list(normalized)
                         affected_nodes.add(v["node_id"])
-                    # Always update matching property_provenance entries across shared vertices
+                    # Update matching property_provenance entries scoped by (source_id, source_item_id)
                     for prov_list in (v.get("property_provenance") or {}).values():
                         for entry in prov_list:
-                            if entry.get("source_item_id") == source_item_id:
+                            entry_sid = entry.get("source_id")
+                            if entry.get("source_item_id") == source_item_id and (
+                                entry_sid is None or entry_sid == source_id
+                            ):
                                 entry["allowed_principals"] = list(normalized)
 
                 for e in self.store.edges.values():
@@ -39,7 +42,10 @@ class AclSyncManager:
                         e["allowed_principals"] = list(normalized)
 
                 for alias_rec in self.store.aliases.values():
-                    if alias_rec.get("source_item_id") == source_item_id:
+                    alias_sid = alias_rec.get("source_id")
+                    if alias_rec.get("source_item_id") == source_item_id and (
+                        alias_sid is None or alias_sid == source_id
+                    ):
                         alias_rec["allowed_principals"] = list(normalized)
 
                 # Recompute incident SAME_AS edges as strict intersection of endpoint principals
@@ -55,8 +61,9 @@ class AclSyncManager:
                                 & set((vb or {}).get("allowed_principals", []))
                             )
 
-                if self._on_acl_change is not None:
-                    self._on_acl_change(source_id, source_item_id, normalized)
+        # Invoke external callback (e.g., LanceDBTarget / cache invalidation) OUTSIDE self.store.lock (SYS-09)
+        if changed and self._on_acl_change is not None:
+            self._on_acl_change(source_id, source_item_id, normalized)
         return changed
 
     def set_user_principals(self, user_id: str, principals: list[str]) -> None:

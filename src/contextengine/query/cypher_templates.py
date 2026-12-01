@@ -1,54 +1,49 @@
-"""Ontology-generated parameterized graph query templates and hardened read-only raw query validator."""
+"""Read-only parameterized Cypher/SQL query templates and strict raw-query validator (FR-043)."""
 
 from __future__ import annotations
 
 import re
 
-FORBIDDEN_KEYWORDS_RE = re.compile(
-    r"\b("
-    r"CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|INSERT|UPDATE|TRUNCATE|"
-    r"GRANT|REVOKE|COPY|CALL|DO|EXECUTE|PREPARE|DEALLOCATE|VACUUM|ANALYZE|"
-    r"LOCK|LISTEN|NOTIFY|LOAD|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|PG_TERMINATE_BACKEND|"
-    r"AG_CATALOG"
-    r")\b",
-    re.IGNORECASE,
-)
-COMMENT_OR_DOLLAR_RE = re.compile(r"(--|/\*|\*/|//|\$)")
-LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
-
 ALLOWED_TEMPLATES = frozenset(
     {"count_by", "filter_entities", "top_connected", "relationship_breakdown"}
 )
 
+FORBIDDEN_KEYWORDS_RE = re.compile(
+    r"\b("
+    r"CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|INSERT|UPDATE|TRUNCATE|"
+    r"GRANT|REVOKE|COPY|CALL|LOAD|DO|EXECUTE|PREPARE|DEALLOCATE|"
+    r"set_config|pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|"
+    r"pg_terminate_backend|pg_cancel_backend|lo_import|lo_export|dblink|dblink_exec|"
+    r"generate_series|ag_catalog|information_schema|pg_catalog"
+    r")\b",
+    re.IGNORECASE,
+)
+
+FORBIDDEN_SYNTAX_RE = re.compile(r"(;|--|\*/|/\*|//|\$[a-zA-Z0-9_]*\$|\bLIMIT\s+ALL\b|\bFETCH\s+FIRST\b)", re.IGNORECASE)
+LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
+
 
 class RawQueryValidationError(ValueError):
-    """Raised when a raw Cypher/SQL query violates read-only or single-statement rules."""
+    """Raised when an operator-enabled raw query violates read-only or bounding rules."""
 
 
-def validate_readonly_raw_query(query: str, max_limit: int = 200) -> str:
-    """Validate that a raw query is a single read-only SELECT/MATCH statement and enforce LIMIT."""
+def validate_readonly_raw_query(query: str, *, max_limit: int = 200) -> str:
+    """Validate an optional raw read-only query: single statement, no write/GUC/catalog ops, single bounded LIMIT."""
     stripped = query.strip()
     if not stripped:
         raise RawQueryValidationError("Query must not be empty")
-    if COMMENT_OR_DOLLAR_RE.search(stripped):
-        raise RawQueryValidationError("Comments and dollar-quote tokens are forbidden in raw queries")
-    if ";" in stripped.rstrip(";"):
-        raise RawQueryValidationError("Multiple SQL/Cypher statements are forbidden")
-    stripped = stripped.rstrip(";").strip()
-
+    if FORBIDDEN_SYNTAX_RE.search(stripped):
+        raise RawQueryValidationError(
+            "Forbidden syntax in raw query (comments, semicolons, dollar-quotes, LIMIT ALL, or FETCH FIRST)"
+        )
     if FORBIDDEN_KEYWORDS_RE.search(stripped):
-        raise RawQueryValidationError("Write, DDL, or restricted function keywords are forbidden")
-
-    upper_start = stripped.upper()
-    if not (upper_start.startswith("MATCH ") or upper_start.startswith("SELECT ")):
-        raise RawQueryValidationError("Raw read-only queries must start with MATCH or SELECT")
-
-    matches = list(LIMIT_RE.finditer(stripped))
-    if not matches:
-        return f"{stripped} LIMIT {max_limit}"
-    if len(matches) > 1:
-        raise RawQueryValidationError("Multiple LIMIT clauses are not allowed")
-    requested = int(matches[0].group(1))
-    if requested > max_limit:
-        return LIMIT_RE.sub(f"LIMIT {max_limit}", stripped, count=1)
+        raise RawQueryValidationError(
+            "Forbidden write, GUC-mutation, catalog, or administrative operation in read-only query"
+        )
+    limits = LIMIT_RE.findall(stripped)
+    if len(limits) != 1:
+        raise RawQueryValidationError("Raw read-only queries must include exactly one explicit numeric LIMIT clause")
+    limit_val = int(limits[0])
+    if limit_val <= 0 or limit_val > max_limit:
+        raise RawQueryValidationError(f"LIMIT {limit_val} exceeds hard cap {max_limit}")
     return stripped

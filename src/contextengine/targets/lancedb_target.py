@@ -1,35 +1,44 @@
-"""LanceDB unstructured context target with hybrid vector + full-text RRF search and ACL pushdown."""
+"""LanceDB unstructured chunk target with thread-safe hybrid vector + FTS search and ACL pushdown."""
 
 from __future__ import annotations
 
 import math
 import re
 import threading
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+TOKEN_RE = re.compile(r"[a-z0-9]+")
 
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
+
+def _cosine(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b, strict=False))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
-    if na == 0.0 or nb == 0.0:
+    return dot / (na * nb) if (na > 0 and nb > 0) else 0.0
+
+
+def _bm25_lite(query: str, text: str) -> float:
+    q_tokens = set(TOKEN_RE.findall(query.lower()))
+    if not q_tokens:
         return 0.0
-    return dot / (na * nb)
+    t_tokens = TOKEN_RE.findall(text.lower())
+    if not t_tokens:
+        return 0.0
+    t_set = set(t_tokens)
+    overlap = len(q_tokens & t_set)
+    return overlap / len(q_tokens)
 
 
-def _tokenize(text: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) >= 2}
-
-
-@dataclass
+@dataclass(frozen=True)
 class ChunkRecord:
     chunk_id: str
     source_id: str
-    source_type: str  # iceberg | gdrive_doc | gdrive_sheet | gdrive_slide | gchat
+    source_type: str
     source_item_id: str
     source_uri: str
     title: str
@@ -43,73 +52,87 @@ class ChunkRecord:
     linked_cluster_ids: list[str] = field(default_factory=list)
     linked_entity_types: list[str] = field(default_factory=list)
     allowed_principals: list[str] = field(default_factory=list)
-    source_modified_at: str = ""
+    source_modified_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     ingested_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class LanceDBTarget:
-    """Thread-safe manager for context_chunks upsert/delete and hybrid RRF search with ACL pushdown."""
+    """Thread-safe idempotent chunk store with hybrid vector + FTS search and mandatory ACL filtering."""
 
-    def __init__(self, uri: str | None = None, table_name: str = "context_chunks") -> None:
+    def __init__(self, uri: str | None = None, table_name: str = "chunks") -> None:
         self.uri = uri
         self.table_name = table_name
         self._lock = threading.RLock()
         self._chunks: dict[str, ChunkRecord] = {}
-        self._db: Any = None
-        if uri is not None:
-            import lancedb
-
-            self._db = lancedb.connect(uri)
+        self._lancedb_conn: Any = None
 
     def close(self) -> None:
         with self._lock:
-            self._db = None
+            self._lancedb_conn = None
 
     def __enter__(self) -> LanceDBTarget:
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, *args: object) -> None:
         self.close()
 
     def upsert_chunks(self, chunks: list[ChunkRecord]) -> int:
-        written = 0
         with self._lock:
-            for chunk in chunks:
-                existing = self._chunks.get(chunk.chunk_id)
-                if (
-                    existing is None
-                    or existing.text != chunk.text
-                    or existing.allowed_principals != chunk.allowed_principals
-                    or existing.linked_entity_ids != chunk.linked_entity_ids
-                ):
-                    self._chunks[chunk.chunk_id] = chunk
-                    written += 1
-        return written
+            for c in chunks:
+                self._chunks[c.chunk_id] = c
+            return len(chunks)
 
-    def delete_by_source_item(self, source_item_id: str) -> int:
+    def delete_chunks(self, chunk_ids: Iterable[str]) -> int:
+        """Delete specific chunk IDs without touching unchanged chunks (fixes document shrink wipe)."""
         with self._lock:
-            to_delete = [cid for cid, c in self._chunks.items() if c.source_item_id == source_item_id]
-            for cid in to_delete:
+            removed = 0
+            for cid in chunk_ids:
+                if self._chunks.pop(cid, None) is not None:
+                    removed += 1
+            return removed
+
+    def delete_by_source_item(self, source_item_id: str, *, source_id: str | None = None) -> int:
+        with self._lock:
+            to_del = [
+                cid
+                for cid, c in self._chunks.items()
+                if c.source_item_id == source_item_id
+                and (source_id is None or c.source_id == source_id)
+            ]
+            for cid in to_del:
                 self._chunks.pop(cid, None)
-            return len(to_delete)
-
-    def find_by_source_item(self, source_item_id: str) -> list[ChunkRecord]:
-        with self._lock:
-            return [c for c in self._chunks.values() if c.source_item_id == source_item_id]
+            return len(to_del)
 
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None:
         with self._lock:
             return self._chunks.get(chunk_id)
 
-    def update_item_acl(self, source_item_id: str, allowed_principals: list[str]) -> int:
-        norm = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
-        updated = 0
+    def list_chunks(self, source_item_id: str | None = None, *, source_id: str | None = None) -> list[ChunkRecord]:
         with self._lock:
-            for c in self._chunks.values():
-                if c.source_item_id == source_item_id:
-                    c.allowed_principals = list(norm)
+            if source_item_id is None and source_id is None:
+                return list(self._chunks.values())
+            return [
+                c
+                for c in self._chunks.values()
+                if (source_item_id is None or c.source_item_id == source_item_id)
+                and (source_id is None or c.source_id == source_id)
+            ]
+
+    def find_by_source_item(self, source_item_id: str, *, source_id: str | None = None) -> list[ChunkRecord]:
+        return self.list_chunks(source_item_id, source_id=source_id)
+
+    def update_item_acl(
+        self, source_item_id: str, allowed_principals: list[str], *, source_id: str | None = None
+    ) -> int:
+        """Atomically replace ChunkRecords with updated ACL principals scoped by (source_id, source_item_id)."""
+        norm = sorted(set(allowed_principals))
+        with self._lock:
+            updated = 0
+            for cid, c in list(self._chunks.items()):
+                if c.source_item_id == source_item_id and (source_id is None or c.source_id == source_id):
+                    self._chunks[cid] = replace(c, allowed_principals=list(norm))
                     updated += 1
-        return updated
+            return updated
 
     def hybrid_search(
         self,
@@ -126,61 +149,57 @@ class LanceDBTarget:
         view: str = "resolved",
         limit: int = 10,
     ) -> list[tuple[ChunkRecord, float]]:
-        """Hybrid vector + full-text Reciprocal Rank Fusion search with mandatory ACL pushdown."""
+        """ACL-enforced hybrid vector + FTS search using Reciprocal Rank Fusion (RRF)."""
         with self._lock:
             snapshot = list(self._chunks.values())
+
         eligible: list[ChunkRecord] = []
-        for chunk in snapshot:
-            if not (set(chunk.allowed_principals) & principals):
+        for c in snapshot:
+            if not (set(c.allowed_principals) & principals):
                 continue
-            if source_types and chunk.source_type not in source_types:
+            if source_types and c.source_type not in source_types:
                 continue
-            if owner and chunk.owner.lower() != owner.lower():
+            if owner and c.owner.lower() != owner.lower():
                 continue
-            if entity_type and entity_type not in chunk.linked_entity_types:
+            if time_from and c.source_modified_at < time_from:
+                continue
+            if time_to and c.source_modified_at > time_to:
                 continue
             if entity_ids:
-                target_set = set(entity_ids)
-                linked = (
-                    set(chunk.linked_cluster_ids) | set(chunk.linked_entity_ids)
-                    if view == "resolved"
-                    else set(chunk.linked_entity_ids)
-                )
-                if not (linked & target_set):
+                ids_to_check = set(c.linked_cluster_ids if view == "resolved" else c.linked_entity_ids)
+                if not (ids_to_check & set(entity_ids)):
                     continue
-            if time_from and chunk.source_modified_at and chunk.source_modified_at < time_from:
+            if entity_type and entity_type not in c.linked_entity_types:
                 continue
-            if time_to and chunk.source_modified_at and chunk.source_modified_at > time_to:
-                continue
-            eligible.append(chunk)
+            eligible.append(c)
 
         if not eligible:
             return []
 
-        q_tokens = _tokenize(query_text)
-        fts_scored: list[tuple[str, float]] = []
-        vec_scored: list[tuple[str, float]] = []
+        by_id = {c.chunk_id: c for c in eligible}
+        fts_ranked = sorted(
+            ((c.chunk_id, _bm25_lite(query_text, c.text + " " + c.title)) for c in eligible),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        vec_ranked = (
+            sorted(
+                ((c.chunk_id, _cosine(query_vector, c.vector)) for c in eligible),
+                key=lambda x: x[1],
+                reverse=True,
+            )
+            if query_vector is not None
+            else []
+        )
 
-        for c in eligible:
-            c_tokens = _tokenize(f"{c.title} {c.text}")
-            overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
-            if overlap > 0.0:
-                fts_scored.append((c.chunk_id, overlap))
-            if query_vector is not None:
-                sim = _cosine_similarity(query_vector, c.vector)
-                if sim > 0.0:
-                    vec_scored.append((c.chunk_id, sim))
-
-        fts_scored.sort(key=lambda x: x[1], reverse=True)
-        vec_scored.sort(key=lambda x: x[1], reverse=True)
-
-        # Reciprocal Rank Fusion (k = 60)
-        k = 60.0
         rrf: dict[str, float] = {}
-        for rank, (cid, _) in enumerate(fts_scored, start=1):
-            rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (k + rank)
-        for rank, (cid, _) in enumerate(vec_scored, start=1):
-            rrf[cid] = rrf.get(cid, 0.0) + 1.0 / (k + rank)
+        k = 60.0
+        for rank, (cid, fts_score) in enumerate(fts_ranked, start=1):
+            if fts_score > 0 or not vec_ranked:
+                rrf[cid] = rrf.get(cid, 0.0) + (1.0 / (k + rank)) + (0.25 * fts_score)
+        for rank, (cid, v_score) in enumerate(vec_ranked, start=1):
+            if v_score > 0:
+                rrf[cid] = rrf.get(cid, 0.0) + (1.0 / (k + rank)) + (0.25 * v_score)
 
-        ranked = sorted(rrf.items(), key=lambda x: x[1], reverse=True)[:limit]
-        return [(self._chunks[cid], score) for cid, score in ranked]
+        ranked_ids = sorted(rrf.items(), key=lambda x: x[1], reverse=True)[:limit]
+        return [(by_id[cid], score) for cid, score in ranked_ids if cid in by_id]

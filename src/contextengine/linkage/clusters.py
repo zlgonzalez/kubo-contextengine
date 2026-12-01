@@ -30,51 +30,53 @@ class ClusterManager:
         decided_at: str | None = None,
     ) -> dict[str, Any]:
         """Create/update a canonical SAME_AS edge and union the two identity clusters."""
-        a, b = canonical_pair(node_a_id, node_b_id)
-        edge_id = derive_edge_id("SAME_AS", a, b)
-        now = decided_at or datetime.now(UTC).isoformat()
+        with self.store.lock:
+            a, b = canonical_pair(node_a_id, node_b_id)
+            edge_id = derive_edge_id("SAME_AS", a, b)
+            now = decided_at or datetime.now(UTC).isoformat()
 
-        va = self.store.vertices.get(a)
-        vb = self.store.vertices.get(b)
-        principals = sorted(
-            set((va or {}).get("allowed_principals", [])) & set((vb or {}).get("allowed_principals", []))
-        )
+            va = self.store.vertices.get(a)
+            vb = self.store.vertices.get(b)
+            principals = sorted(
+                set((va or {}).get("allowed_principals", [])) & set((vb or {}).get("allowed_principals", []))
+            )
 
-        edge = {
-            "edge_id": edge_id,
-            "edge_type": "SAME_AS",
-            "from_node_id": a,
-            "to_node_id": b,
-            "origin": "linkage",
-            "properties": {
+            edge = {
+                "edge_id": edge_id,
+                "edge_type": "SAME_AS",
+                "from_node_id": a,
+                "to_node_id": b,
+                "origin": "linkage",
+                "properties": {
+                    "decision_id": decision_id,
+                    "score": float(score),
+                    "outcome": outcome,
+                    "ruleset_id": ruleset_id,
+                    "ruleset_version": ruleset_version,
+                    "decided_at": now,
+                },
+                "confidence": float(score),
+                "source_id": None,
+                "source_item_id": None,
+                "mapping_id": None,
+                "mapping_version": None,
+                "extraction_version": None,
                 "decision_id": decision_id,
-                "score": float(score),
-                "outcome": outcome,
-                "ruleset_id": ruleset_id,
-                "ruleset_version": ruleset_version,
-                "decided_at": now,
-            },
-            "confidence": float(score),
-            "source_id": None,
-            "source_item_id": None,
-            "mapping_id": None,
-            "mapping_version": None,
-            "extraction_version": None,
-            "decision_id": decision_id,
-            "allowed_principals": principals,
-            "updated_at": now,
-        }
-        self.store.edges[edge_id] = edge
-        self._union_clusters(a, b)
-        return edge
+                "allowed_principals": principals,
+                "updated_at": now,
+            }
+            self.store.edges[edge_id] = edge
+            self._union_clusters(a, b)
+            return edge
 
     def remove_same_as_edge(self, node_a_id: str, node_b_id: str) -> bool:
-        a, b = canonical_pair(node_a_id, node_b_id)
-        edge_id = derive_edge_id("SAME_AS", a, b)
-        removed = self.store.edges.pop(edge_id, None) is not None
-        if removed:
-            self.recompute_after_edge_removal(a, b)
-        return removed
+        with self.store.lock:
+            a, b = canonical_pair(node_a_id, node_b_id)
+            edge_id = derive_edge_id("SAME_AS", a, b)
+            removed = self.store.edges.pop(edge_id, None) is not None
+            if removed:
+                self.recompute_after_edge_removal(a, b)
+            return removed
 
     def _same_as_adjacency(self) -> dict[str, set[str]]:
         adj: dict[str, set[str]] = {}

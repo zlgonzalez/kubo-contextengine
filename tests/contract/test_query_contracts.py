@@ -62,6 +62,8 @@ def test_http_api_with_verified_jwt(http_client, rsa_keypair, agent_fixture):
         {
             "sub": "alice",
             "email": "alice@example.com",
+            "email_verified": True,
+            "aud": "kubo-contextengine",
             "exp": datetime.now(UTC) + timedelta(minutes=10),
         },
         priv,

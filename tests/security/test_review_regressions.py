@@ -525,3 +525,135 @@ def test_oidc_jwks_error_raises_auth_error() -> None:
     verifier = OIDCVerifier(settings)
     with pytest.raises(AuthError):
         verifier.verify_token("eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJzdWIiOiJ1In0.sig")
+
+
+def test_pass2_mcp_http_auth_set_config_shrink_undo_and_hygiene(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from contextengine.flows.runner import SyncRunner, UnstructuredItem
+    from contextengine.query.mcp_server import ContextEngineMCPServer, MCPAuthMiddleware
+
+    # 1. set_config / dblink / generate_series / LIMIT ALL blocked in raw query validator (SEC-06)
+    for bad in [
+        "SELECT set_config('contextengine.principals', 'group:exec', false) LIMIT 1",
+        "SELECT pg_read_binary_file('/etc/passwd') LIMIT 1",
+        "SELECT * FROM dblink('host=evil', 'SELECT 1') LIMIT 1",
+        "SELECT * FROM generate_series(1, 1000000) LIMIT 10",
+        "MATCH (n) RETURN n LIMIT ALL",
+    ]:
+        with pytest.raises(RawQueryValidationError):
+            validate_readonly_raw_query(bad, max_limit=50)
+
+    # 2. HTTP MCP transport MUST NOT fall back to ambient CONTEXTENGINE_AUTH_TOKEN (SEC-01)
+    priv, pub = _rsa_keypair()
+    settings = Settings(oidc_issuer="https://idp.example.com", oidc_audience="ctx-api")
+    verifier = OIDCVerifier(settings, public_key=pub)
+    tok = jwt.encode(
+        {
+            "sub": "u-http",
+            "email": "u@acme.com",
+            "email_verified": True,
+            "iss": "https://idp.example.com",
+            "aud": "ctx-api",
+            "exp": int(time.time()) + 300,
+        },
+        priv,
+        algorithm="RS256",
+    )
+    monkeypatch.setenv("CONTEXTENGINE_AUTH_TOKEN", tok)
+    store = InMemoryStore()
+    lancedb = LanceDBTarget()
+    svc = QueryService(store, lancedb, settings=settings)
+    mcp_http = ContextEngineMCPServer(svc, verifier=verifier, transport="http")
+    res_unauth = mcp_http.call_tool("describe_ontology", {})
+    assert res_unauth["error"]["code"] == "FORBIDDEN"
+
+    # MCPAuthMiddleware rejects missing Authorization header with 401 + WWW-Authenticate: Bearer
+    sent: list[dict[str, Any]] = []
+
+    async def fake_app(_scope: Any, _receive: Any, _send: Any) -> None:
+        sent.append({"called": True})
+
+    async def fake_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b""}
+
+    async def fake_send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
+
+    mw = MCPAuthMiddleware(fake_app, verifier)
+    asyncio.run(mw({"type": "http", "headers": []}, fake_receive, fake_send))
+    assert sent[0]["status"] == 401
+
+    # 3. Document shrink preserves unchanged chunks and removes ONLY trailing chunks (SYS-03)
+    reg = RegistryStore(store)
+    src = reg.register_source(SourceSpec(name="docs", source_type="gdrive", config={}))
+    runner = SyncRunner(db_pool=store, lancedb_target=lancedb)
+    from contextengine.flows.runner import SyncStats
+
+    item3 = UnstructuredItem(
+        source_name="docs",
+        source_type="gdrive_doc",
+        source_item_id="doc-shrink",
+        source_uri="gdrive://doc-shrink",
+        title="Doc",
+        owner="alice@acme.com",
+        modified_at="2026-01-01T00:00:00Z",
+        allowed_principals=["user:alice@acme.com"],
+        sections=[("s1", "First paragraph"), ("s2", "Second paragraph"), ("s3", "Third paragraph")],
+    )
+    runner._sync_unstructured_item(store.sources[src.name], item3, SyncStats())
+    assert len(lancedb.list_chunks("doc-shrink", source_id=src.id)) == 3
+
+    item2 = UnstructuredItem(
+        source_name="docs",
+        source_type="gdrive_doc",
+        source_item_id="doc-shrink",
+        source_uri="gdrive://doc-shrink",
+        title="Doc",
+        owner="alice@acme.com",
+        modified_at="2026-01-02T00:00:00Z",
+        allowed_principals=["user:alice@acme.com"],
+        sections=[("s1", "First paragraph"), ("s2", "Second paragraph")],
+    )
+    runner._sync_unstructured_item(store.sources[src.name], item2, SyncStats())
+    remaining = lancedb.list_chunks("doc-shrink", source_id=src.id)
+    assert len(remaining) == 2
+    assert {c.text for c in remaining} == {"First paragraph", "Second paragraph"}
+
+    # 4. undo_decision removes SAME_AS edge and splits cluster (SYS-06 / SPEC-05)
+    mirror = AgeMirrorTarget(store)
+    _put_vertex(mirror, node_id="u1", label="U1", allowed_principals=["user:alice@acme.com"])
+    _put_vertex(mirror, node_id="u2", label="U2", allowed_principals=["user:alice@acme.com"])
+    ledger = LinkageLedger(store)
+    rev = ledger.enqueue_review(kind="pair", candidates=[{"node_a_id": "u1", "node_b_id": "u2", "score": 0.7}])
+    dec = ledger.accept_review(rev["review_id"], decided_by="alice", target_node_id="u2")
+    # Pair accept uses prior node_a/node_b or explicit pair; test undo on direct rule decision
+    dec2, _ = ledger.record_rule_decision(
+        kind="pair",
+        node_a_id="u1",
+        node_b_id="u2",
+        ruleset_id=None,
+        ruleset_version=1,
+        field_scores={"name": 1.0},
+        total_score=1.0,
+        outcome="match",
+    )
+    assert dec2 is not None
+    ClusterManager(store).upsert_same_as_edge(
+        "u1", "u2", decision_id=dec2["decision_id"], score=1.0, outcome="match", ruleset_id="r", ruleset_version=1
+    )
+    assert store.vertices["u1"]["cluster_id"] == store.vertices["u2"]["cluster_id"]
+    ledger.undo_decision(dec2["decision_id"], decided_by="alice")
+    assert store.vertices["u1"]["cluster_id"] != store.vertices["u2"]["cluster_id"]
+    _ = dec
+
+    # 5. Secret validation blocks URI passwords & list-nested secrets; TLS check is case-insensitive (HYG-02/03)
+    with pytest.raises(SchemaValidationError, match="embedded password"):
+        reg.register_source(
+            SourceSpec(name="pgbad", source_type="iceberg", config={"url": "postgresql://u:secret@db.prod/app"})
+        )
+    with pytest.raises(ValueError, match="https://"):
+        Settings(ai_gateway_base_url="HTTP://remote.example.com/v1")
+    with pytest.raises(ValueError, match="sslmode"):
+        Settings(pg_rw_dsn="postgresql://u:p@db.prod.example.com:5432/ctx")
+

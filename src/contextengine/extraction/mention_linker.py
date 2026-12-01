@@ -377,8 +377,16 @@ class MentionLinker:
                 outcome.linked_entity_types.append(mention.entity_type)
 
         # Persist extracted relationships (origin='extracted', FR-024)
+        reserved_predicates = {"SAME_AS", "POSSIBLE_SAME_AS", "MENTIONS"}
+        active_rel_types = {
+            r["name"] for r in self.store.relationship_types if r.get("status") == "active"
+        }
         for rel in payload.relationships:
             if rel.confidence < self.min_extraction_confidence:
+                continue
+            if rel.predicate in reserved_predicates:
+                continue
+            if active_rel_types and rel.predicate not in active_rel_types:
                 continue
             from_nid = surface_to_node.get(rel.subject.strip().lower())
             to_nid = surface_to_node.get(rel.object.strip().lower())
@@ -413,6 +421,30 @@ class MentionLinker:
         outcome.linked_cluster_ids = sorted(set(outcome.linked_cluster_ids))
         outcome.linked_entity_types = sorted(set(outcome.linked_entity_types))
         return outcome
+
+    def cleanup_chunks(self, chunk_ids: list[str]) -> None:
+        """Remove specific Chunk vertices, their MENTIONS/extracted edges, and mention records (SYS-03)."""
+        cid_set = set(chunk_ids)
+        if not cid_set:
+            return
+        with self.store.lock:
+            for cid in cid_set:
+                self.store.vertices.pop(cid, None)
+            for eid in [
+                eid
+                for eid, e in self.store.edges.items()
+                if e["from_node_id"] in cid_set
+                or e.get("properties", {}).get("chunk_id") in cid_set
+            ]:
+                self.store.edges.pop(eid, None)
+            deleted_mids = [
+                mid for mid, m in self.store.mentions.items() if m.get("chunk_id") in cid_set
+            ]
+            for mid in deleted_mids:
+                self.store.mentions.pop(mid, None)
+            for r in self.store.review_queue.values():
+                if r.get("mention_id") in deleted_mids and r["status"] == "pending":
+                    r["status"] = "invalidated"
 
     def cleanup_source_item(self, source_item_id: str) -> None:
         """Remove Chunk vertices, MENTIONS, extracted edges, orphan aliases, and unstructured-only vertices."""

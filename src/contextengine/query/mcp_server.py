@@ -1,12 +1,61 @@
-"""FastMCP server exposing all 9 read-only Context Engine agent query tools."""
+"""FastMCP server exposing all 9 read-only Context Engine agent query tools with per-request OIDC auth."""
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import MutableMapping
+from contextvars import ContextVar
 from typing import Any
 
 from contextengine.acl.auth import AuthError, OIDCVerifier, VerifiedPrincipal
 from contextengine.query.service import QueryError, QueryService
+
+_REQUEST_PRINCIPAL: ContextVar[VerifiedPrincipal | None] = ContextVar(
+    "contextengine_mcp_principal", default=None
+)
+
+
+class MCPAuthMiddleware:
+    """ASGI middleware enforcing verified OIDC Bearer JWTs on every HTTP /mcp request (FR-058, SEC-01)."""
+
+    def __init__(self, app: Any, verifier: OIDCVerifier) -> None:
+        self.app = app
+        self.verifier = verifier
+
+    async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers = dict(scope.get("headers") or [])
+        auth_bytes = raw_headers.get(b"authorization")
+        auth_header = auth_bytes.decode("latin-1") if auth_bytes else None
+        try:
+            principal = self.verifier.verify_bearer_header(auth_header)
+        except AuthError:
+            body = json.dumps(
+                {"error": {"code": "FORBIDDEN", "message": "Invalid or missing Bearer token"}}
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        token = _REQUEST_PRINCIPAL.set(principal)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _REQUEST_PRINCIPAL.reset(token)
 
 
 class ContextEngineMCPServer:
@@ -17,10 +66,13 @@ class ContextEngineMCPServer:
         service: QueryService,
         default_principal: VerifiedPrincipal | None = None,
         verifier: OIDCVerifier | None = None,
+        *,
+        transport: str = "stdio",
     ) -> None:
         self.service = service
         self.default_principal = default_principal
         self.verifier = verifier
+        self.transport = transport
 
     def _resolve_principal(
         self,
@@ -29,11 +81,29 @@ class ContextEngineMCPServer:
     ) -> VerifiedPrincipal | None:
         if principal is not None:
             return principal
-        token = bearer_token or os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
-        if token and self.verifier is not None:
-            header = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+
+        # Per-request authenticated principal propagated by MCPAuthMiddleware (HTTP transport)
+        req_principal = _REQUEST_PRINCIPAL.get()
+        if req_principal is not None:
+            return req_principal
+
+        if bearer_token is not None:
+            if self.verifier is None:
+                raise AuthError("OIDC verifier is not configured")
+            header = bearer_token if bearer_token.lower().startswith("bearer ") else f"Bearer {bearer_token}"
             return self.verifier.verify_bearer_header(header)
-        return self.default_principal
+
+        # Ambient env token is ONLY permitted on local stdio transport, never on multi-tenant HTTP
+        if self.transport == "stdio":
+            env_token = os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
+            if env_token:
+                if self.verifier is None:
+                    raise AuthError("OIDC verifier is not configured")
+                header = env_token if env_token.lower().startswith("bearer ") else f"Bearer {env_token}"
+                return self.verifier.verify_bearer_header(header)
+            return self.default_principal
+
+        return None
 
     def call_tool(
         self,
@@ -52,7 +122,7 @@ class ContextEngineMCPServer:
             return QueryError(
                 "FORBIDDEN",
                 "Verified end-user principal is required",
-                hint="Provide a verified OIDC Bearer JWT (or CONTEXTENGINE_AUTH_TOKEN for stdio).",
+                hint="Provide a verified OIDC Bearer JWT in the Authorization header.",
             ).to_dict()
 
         try:
@@ -79,10 +149,13 @@ class ContextEngineMCPServer:
             return exc.to_dict()
 
     def build_fastmcp(self) -> Any:
-        """Build a live FastMCP server instance with all 9 contracted tools registered."""
-        from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
+        """Build a live FastMCP / MCPServer instance with all 9 contracted tools registered."""
+        try:
+            from mcp.server.fastmcp import FastMCP as MCPCls  # type: ignore[attr-defined]
+        except ImportError:
+            from mcp.server.mcpserver import MCPServer as MCPCls
 
-        mcp = FastMCP("kubo-contextengine")
+        mcp = MCPCls("kubo-contextengine")
 
         @mcp.tool()
         def describe_ontology() -> dict[str, Any]:

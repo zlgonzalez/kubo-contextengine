@@ -371,13 +371,40 @@ class QueryService:
             except GatewayError:
                 warnings.append("AI gateway unavailable; fell back to full-text search only.")
 
+        # Pre-filter caller-supplied entity_ids by caller visibility to prevent IDOR filter oracle (SEC-09)
+        filtered_entity_ids: list[str] | None = None
+        if entity_ids is not None:
+            filtered_entity_ids = [
+                eid for eid in entity_ids if self._visible_cluster_members(eid, principals)
+            ]
+            if not filtered_entity_ids:
+                env = QueryEnvelope(
+                    data={"passages": [], "next_cursor": None},
+                    view=view,
+                    citations=[],
+                    freshness=self._freshness(),
+                    truncated=False,
+                    warnings=warnings,
+                )
+                if not _internal:
+                    self._audit(
+                        principal,
+                        "search_context",
+                        {"query": query, "view": view, "limit": capped_limit},
+                        view,
+                        0,
+                        int((time.monotonic() - t0) * 1000),
+                        False,
+                    )
+                return env
+
         offset = int(cursor) if (cursor and cursor.isdigit()) else 0
         hits = self.lancedb.hybrid_search(
             query_text=query,
             query_vector=q_vec,
             principals=principals,
             source_types=source_types,
-            entity_ids=entity_ids,
+            entity_ids=filtered_entity_ids,
             entity_type=entity_type,
             owner=owner,
             time_from=time_from,
@@ -654,8 +681,9 @@ class QueryService:
         truncated = len(mentions) > capped_m
         mentions = mentions[:capped_m]
 
+        resolved_id = min(m["node_id"] for m in visible_members)
         entity_out = {
-            "id": primary["cluster_id"] if view == "resolved" else primary["node_id"],
+            "id": resolved_id if view == "resolved" else primary["node_id"],
             "entity_type": primary["entity_type"],
             "label": primary["label"],
             "attributes": attributes,

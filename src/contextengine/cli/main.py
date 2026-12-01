@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import typer
 
 from contextengine.acl.auth import OIDCVerifier, VerifiedPrincipal
+from contextengine.acl.sync import AclSyncManager
 from contextengine.config import Settings
 from contextengine.db.backend import InMemoryStore, create_store
 from contextengine.db.postgres import PostgresDatabase
@@ -20,7 +22,7 @@ from contextengine.linkage.interface import LinkageRulesetSpec
 from contextengine.linkage.ledger import LinkageLedger
 from contextengine.mapping.introspect import MappingIntrospector
 from contextengine.query.http_api import create_http_app
-from contextengine.query.mcp_server import ContextEngineMCPServer
+from contextengine.query.mcp_server import ContextEngineMCPServer, MCPAuthMiddleware
 from contextengine.query.service import QueryError, QueryService
 from contextengine.registry.models import (
     EntityTypeSpec,
@@ -85,9 +87,18 @@ def _principal_from_as(as_user: str) -> VerifiedPrincipal:
 def _resolve_cli_principal(as_user: str | None, settings: Settings) -> VerifiedPrincipal:
     token = os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
     if token:
-        verifier = OIDCVerifier(settings)
+        verifier = OIDCVerifier(
+            settings, principal_resolver=AclSyncManager(_DEFAULT_STORE).resolve_user_principals
+        )
         header = token if token.lower().startswith("bearer ") else f"Bearer {token}"
         return verifier.verify_bearer_header(header)
+    if settings.env.lower() != "dev":
+        typer.echo(
+            "Error: --as principal impersonation is forbidden outside CONTEXTENGINE_ENV=dev; "
+            "set CONTEXTENGINE_AUTH_TOKEN with a verified OIDC Bearer JWT.",
+            err=True,
+        )
+        raise typer.Exit(code=3)
     if as_user:
         return _principal_from_as(as_user)
     return _principal_from_as("operator@local")
@@ -372,41 +383,40 @@ def serve(
 ) -> None:
     """Start the read-only MCP and/or FastAPI agent query service."""
     settings = Settings()
-    store = create_store(settings, readonly=True)
-    lancedb = LanceDBTarget(uri=settings.lancedb_uri)
-    gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
-    verifier = OIDCVerifier(settings)
-    service = QueryService(store, lancedb, settings=settings, gateway=gateway)
+    with ExitStack() as stack:
+        store = create_store(settings, readonly=True)
+        stack.callback(store.close)
+        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        stack.callback(lancedb.close)
+        gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
+        if gateway is not None:
+            stack.callback(gateway.close)
 
-    if mcp == "stdio":
-        try:
-            server = ContextEngineMCPServer(service, verifier=verifier).build_fastmcp()
+        acl_sync = AclSyncManager(store)
+        verifier = OIDCVerifier(settings, principal_resolver=acl_sync.resolve_user_principals)
+        service = QueryService(store, lancedb, settings=settings, gateway=gateway)
+
+        if mcp == "stdio":
+            server = ContextEngineMCPServer(service, verifier=verifier, transport="stdio").build_fastmcp()
             server.run()
-        finally:
-            if gateway is not None:
-                gateway.close()
-            lancedb.close()
-            store.close()
-        return
+            return
 
-    if api or mcp == "http":
-        import uvicorn
+        if api or mcp == "http":
+            import uvicorn
 
-        http_app = create_http_app(service, verifier, closeables=[store])
-        if mcp == "http":
-            mcp_server = ContextEngineMCPServer(service, verifier=verifier).build_fastmcp()
-            streamable_app = getattr(mcp_server, "streamable_http_app", None)
-            if callable(streamable_app):
-                http_app.mount("/mcp", streamable_app())
-        uvicorn.run(http_app, host=host, port=port)
-        return
+            http_app = create_http_app(service, verifier, closeables=[store])
+            if mcp == "http":
+                mcp_server = ContextEngineMCPServer(
+                    service, verifier=verifier, transport="http"
+                ).build_fastmcp()
+                streamable_app = getattr(mcp_server, "streamable_http_app", None)
+                if callable(streamable_app):
+                    http_app.mount("/mcp", MCPAuthMiddleware(streamable_app(), verifier))
+            uvicorn.run(http_app, host=host, port=port)
+            return
 
-    store.close()
-    lancedb.close()
-    if gateway is not None:
-        gateway.close()
-    typer.echo("Specify --mcp stdio|http and/or --api", err=True)
-    raise typer.Exit(code=2)
+        typer.echo("Specify --mcp stdio|http and/or --api", err=True)
+        raise typer.Exit(code=2)
 
 
 @query_app.command("ontology")

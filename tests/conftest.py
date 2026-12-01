@@ -97,7 +97,13 @@ class RecordedGatewayClient:
         self.call_count = 0
         self.disabled = False
 
-    def embed(self, text: str, purpose: str = "search") -> EmbeddingResult:
+    def close(self) -> None:
+        pass
+
+    def embed(
+        self, text: str, purpose: str = "search", *, max_retries_override: int | None = None
+    ) -> EmbeddingResult:
+        _ = max_retries_override
         if self.disabled:
             raise GatewayError("Gateway offline", retryable=True)
         self.call_count += 1

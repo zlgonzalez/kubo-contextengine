@@ -100,7 +100,10 @@ Updated in the **same PostgreSQL transaction** as `ag_catalog.cypher(...)` write
   - `alias TEXT NOT NULL` (trigram GIN index)
   - `normalized_alias TEXT NOT NULL` (B-tree index on `(entity_type, normalized_alias)`)
   - `source TEXT NOT NULL` (`mapping | schema | confirmed_mention | manual`)
-  - `allowed_principals TEXT[] NOT NULL DEFAULT '{}'` (GIN indexed; fail-closed ACL scope enforced by RLS and query layer)
+  - `source_id UUID` (composite B-tree index on `(source_id, source_item_id)`)
+  - `source_item_id TEXT`
+  - `confidence DOUBLE PRECISION`
+  - `allowed_principals TEXT[] NOT NULL DEFAULT '{}'` (GIN indexed; fail-closed `FORCE ROW LEVEL SECURITY` via `contextengine.principals_json` JSONB `?|` policy)
   - `UNIQUE (node_id, normalized_alias)`
 
 - **`graph_mirror.identity_cluster`**

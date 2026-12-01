@@ -1,82 +1,81 @@
-"""Thread-safe PostgreSQL connection pools (read-write & read-only) and advisory-locked migration runner."""
+"""PostgreSQL 16 connection pool management (separate RW and strictly read-only RO roles)."""
 
 from __future__ import annotations
 
+import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from psycopg_pool import ConnectionPool
+
 from contextengine.config import Settings
 
-MIGRATION_ADVISORY_LOCK_ID = 728391041
+MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "migrations"
 
 
 class PostgresDatabase:
-    """Manages thread-safe psycopg read-write and read-only pools and ordered SQL migrations."""
+    """Manages separate RW (ingestion/CLI) and strictly RO (agent query) psycopg pools."""
 
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self._rw_pool: Any = None
-        self._ro_pool: Any = None
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or Settings()
         self._pool_lock = threading.Lock()
         self._closed = False
+        self._rw_pool: ConnectionPool[Any] | None = None
+        self._ro_pool: ConnectionPool[Any] | None = None
 
-    def _ensure_rw_pool(self) -> Any:
-        if self._rw_pool is None:
-            with self._pool_lock:
-                if self._closed:
-                    raise RuntimeError("PostgresDatabase is closed")
-                if self._rw_pool is None:
-                    from psycopg_pool import ConnectionPool
+    def _ensure_rw_pool(self) -> ConnectionPool[Any]:
+        with self._pool_lock:
+            if self._closed:
+                raise RuntimeError("PostgresDatabase has been closed")
+            if self._rw_pool is None:
+                if self.settings.pg_rw_dsn is None:
+                    raise RuntimeError("PG_RW_DSN is required for read-write database operations")
+                self._rw_pool = ConnectionPool(
+                    conninfo=self.settings.pg_rw_dsn.get_secret_value(),
+                    min_size=1,
+                    max_size=10,
+                    timeout=5.0,
+                    max_idle=300.0,
+                    max_lifetime=3600.0,
+                    check=ConnectionPool.check_connection,
+                    kwargs={
+                        "options": (
+                            f"-c statement_timeout={self.settings.query_statement_timeout_ms} "
+                            "-c lock_timeout=5000"
+                        )
+                    },
+                    open=True,
+                )
+            return self._rw_pool
 
-                    dsn = self.settings.pg_rw_dsn.get_secret_value() if self.settings.pg_rw_dsn else ""
-                    if not dsn:
-                        raise RuntimeError("PG_RW_DSN is required for read-write PostgreSQL access")
-                    self._rw_pool = ConnectionPool(
-                        conninfo=dsn,
-                        min_size=1,
-                        max_size=10,
-                        timeout=5.0,
-                        max_idle=300.0,
-                        max_lifetime=3600.0,
-                        check=ConnectionPool.check_connection,
-                        kwargs={"options": "-c lock_timeout=5000ms"},
-                        open=True,
-                    )
-        return self._rw_pool
-
-    def _ensure_ro_pool(self) -> Any:
-        if self._ro_pool is None:
-            with self._pool_lock:
-                if self._closed:
-                    raise RuntimeError("PostgresDatabase is closed")
-                if self._ro_pool is None:
-                    from psycopg_pool import ConnectionPool
-
-                    dsn = self.settings.pg_ro_dsn.get_secret_value() if self.settings.pg_ro_dsn else ""
-                    if not dsn:
-                        raise RuntimeError("PG_RO_DSN is required for read-only PostgreSQL access")
-                    timeout_ms = int(self.settings.query_statement_timeout_ms)
-                    self._ro_pool = ConnectionPool(
-                        conninfo=dsn,
-                        min_size=1,
-                        max_size=10,
-                        timeout=5.0,
-                        max_idle=300.0,
-                        max_lifetime=3600.0,
-                        check=ConnectionPool.check_connection,
-                        kwargs={
-                            "options": (
-                                f"-c default_transaction_read_only=on "
-                                f"-c statement_timeout={timeout_ms} "
-                                f"-c lock_timeout=2000ms"
-                            )
-                        },
-                        open=True,
-                    )
-        return self._ro_pool
+    def _ensure_ro_pool(self) -> ConnectionPool[Any]:
+        with self._pool_lock:
+            if self._closed:
+                raise RuntimeError("PostgresDatabase has been closed")
+            if self._ro_pool is None:
+                if self.settings.pg_ro_dsn is None:
+                    raise RuntimeError("PG_RO_DSN is required for read-only query operations")
+                self._ro_pool = ConnectionPool(
+                    conninfo=self.settings.pg_ro_dsn.get_secret_value(),
+                    min_size=1,
+                    max_size=10,
+                    timeout=5.0,
+                    max_idle=300.0,
+                    max_lifetime=3600.0,
+                    check=ConnectionPool.check_connection,
+                    kwargs={
+                        "options": (
+                            "-c default_transaction_read_only=on "
+                            f"-c statement_timeout={self.settings.query_statement_timeout_ms} "
+                            "-c lock_timeout=5000"
+                        )
+                    },
+                    open=True,
+                )
+            return self._ro_pool
 
     @contextmanager
     def rw_connection(self) -> Iterator[Any]:
@@ -84,63 +83,75 @@ class PostgresDatabase:
         with pool.connection() as conn:
             try:
                 yield conn
-            except Exception:
-                conn.rollback()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 raise
 
     @contextmanager
-    def ro_connection(self) -> Iterator[Any]:
+    def ro_connection(self, *, principals: Iterable[str] | None = None) -> Iterator[Any]:
+        """Yield a strictly read-only connection, optionally binding transaction-local RLS principals."""
         pool = self._ensure_ro_pool()
         with pool.connection() as conn:
             try:
+                if principals is not None:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT set_config('contextengine.principals_json', %s, true)",
+                            (json.dumps(sorted(set(principals))),),
+                        )
                 yield conn
-            except Exception:
-                conn.rollback()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
                 raise
 
     def run_migrations(self, migrations_dir: Path | None = None) -> list[str]:
-        """Apply ordered *.sql files idempotently under a transaction-scoped advisory lock."""
-        if migrations_dir is None:
-            migrations_dir = Path(__file__).resolve().parents[3] / "migrations"
+        """Apply ordered SQL migrations idempotently under a PostgreSQL advisory lock."""
+        target_dir = migrations_dir or MIGRATIONS_DIR
         applied: list[str] = []
-        sql_files = sorted(migrations_dir.glob("*.sql"))
         with self.rw_connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_ADVISORY_LOCK_ID,))
+                    cur.execute("SET LOCAL lock_timeout = '60s'")
+                    cur.execute("SELECT pg_advisory_xact_lock(728391041)")
                     cur.execute(
                         """
-                        CREATE TABLE IF NOT EXISTS public.schema_migrations (
+                        CREATE TABLE IF NOT EXISTS public.contextengine_schema_migrations (
                             filename TEXT PRIMARY KEY,
                             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                         )
                         """
                     )
-                    cur.execute("SELECT filename FROM public.schema_migrations")
-                    existing = {row[0] for row in cur.fetchall()}
-                    for path in sql_files:
-                        if path.name in existing:
+                    cur.execute("SELECT filename FROM public.contextengine_schema_migrations")
+                    already = {row[0] for row in cur.fetchall()}
+
+                    for sql_file in sorted(target_dir.glob("*.sql")):
+                        if sql_file.name in already:
                             continue
-                        cur.execute(path.read_text(encoding="utf-8"))
+                        sql = sql_file.read_text(encoding="utf-8")
+                        if "-- no-transaction" in sql.splitlines()[:3]:
+                            continue
+                        cur.execute(sql)
                         cur.execute(
-                            "INSERT INTO public.schema_migrations (filename) VALUES (%s)",
-                            (path.name,),
+                            "INSERT INTO public.contextengine_schema_migrations (filename) VALUES (%s)",
+                            (sql_file.name,),
                         )
-                        applied.append(path.name)
+                        applied.append(sql_file.name)
         return applied
 
     def close(self) -> None:
         with self._pool_lock:
             self._closed = True
-            if self._rw_pool is not None:
-                self._rw_pool.close()
-                self._rw_pool = None
-            if self._ro_pool is not None:
-                self._ro_pool.close()
-                self._ro_pool = None
-
-    def __enter__(self) -> PostgresDatabase:
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
+            rw_pool = self._rw_pool
+            ro_pool = self._ro_pool
+            self._rw_pool = None
+            self._ro_pool = None
+        if rw_pool is not None:
+            rw_pool.close()
+        if ro_pool is not None:
+            ro_pool.close()

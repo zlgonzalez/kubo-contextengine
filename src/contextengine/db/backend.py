@@ -80,16 +80,18 @@ class PostgresBackedStore(InMemoryStore):
         self.db = db
         self.readonly = readonly
 
-    def load_from_postgres(self) -> None:
-        """Hydrate registry and graph_mirror state from PostgreSQL using the RO or RW pool."""
-        ctx = self.db.ro_connection() if self.readonly else self.db.rw_connection()
-        with self.lock, ctx as conn, conn.cursor() as cur:
+    def load_from_postgres(self, *, principals: list[str] | None = None) -> None:
+        """Hydrate registry and graph_mirror state under REPEATABLE READ outside self.lock, then swap atomically."""
+        ctx = self.db.ro_connection(principals=principals) if self.readonly else self.db.rw_connection()
+        with ctx as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+
             cur.execute(
                 "SELECT id::text, name, version, status, attributes, key_fields, aliases, "
                 "extraction_guidance, examples, survivorship, created_at::text, created_by "
                 "FROM registry.entity_type"
             )
-            self.entity_types = [
+            entity_types = [
                 {
                     "id": r[0],
                     "name": r[1],
@@ -111,7 +113,7 @@ class PostgresBackedStore(InMemoryStore):
                 "SELECT id::text, name, version, status, from_types, to_types, attributes, "
                 "extraction_guidance, created_at::text, created_by FROM registry.relationship_type"
             )
-            self.relationship_types = [
+            relationship_types = [
                 {
                     "id": r[0],
                     "name": r[1],
@@ -128,14 +130,32 @@ class PostgresBackedStore(InMemoryStore):
             ]
 
             cur.execute(
+                "SELECT id::text, name, source_type, enabled, last_sync_at::text, last_sync_status "
+                "FROM registry.source"
+            )
+            sources = {
+                r[1]: {
+                    "id": r[0],
+                    "name": r[1],
+                    "source_type": r[2],
+                    "config": {},
+                    "enabled": bool(r[3]),
+                    "last_sync_at": r[4],
+                    "last_sync_status": r[5],
+                    "watermark": {},
+                }
+                for r in cur.fetchall()
+            }
+
+            cur.execute(
                 "SELECT node_id, entity_type, label, normalized_key, source_system, source_item_id, "
                 "origin, mapping_id::text, extraction_version, properties, property_provenance, "
                 "allowed_principals, cluster_id, updated_at::text FROM graph_mirror.vertex"
             )
-            self.vertices = {}
-            self.identity_clusters = {}
+            vertices: dict[str, dict[str, Any]] = {}
+            identity_clusters: dict[str, str] = {}
             for r in cur.fetchall():
-                self.vertices[r[0]] = {
+                vertices[r[0]] = {
                     "node_id": r[0],
                     "entity_type": r[1],
                     "label": r[2],
@@ -151,14 +171,14 @@ class PostgresBackedStore(InMemoryStore):
                     "cluster_id": r[12] or r[0],
                     "updated_at": r[13],
                 }
-                self.identity_clusters[r[0]] = r[12] or r[0]
+                identity_clusters[r[0]] = r[12] or r[0]
 
             cur.execute(
                 "SELECT edge_id, edge_type, from_node_id, to_node_id, origin, source_item_id, "
                 "mapping_id::text, extraction_version, decision_id::text, confidence, properties, "
                 "allowed_principals, updated_at::text FROM graph_mirror.edge"
             )
-            self.edges = {
+            edges = {
                 r[0]: {
                     "edge_id": r[0],
                     "edge_type": r[1],
@@ -178,20 +198,33 @@ class PostgresBackedStore(InMemoryStore):
             }
 
             cur.execute(
-                "SELECT node_id, alias, normalized_alias, source, confidence, "
-                "COALESCE(allowed_principals, '{}'::text[]) FROM graph_mirror.alias"
+                "SELECT node_id, entity_type, alias, normalized_alias, source, "
+                "source_id::text, source_item_id, confidence, COALESCE(allowed_principals, '{}'::text[]) "
+                "FROM graph_mirror.alias"
             )
-            self.aliases = {
-                (r[0], r[2]): {
+            aliases = {
+                (r[0], r[3]): {
                     "node_id": r[0],
-                    "alias": r[1],
-                    "normalized_alias": r[2],
-                    "source": r[3],
-                    "confidence": r[4],
-                    "allowed_principals": list(r[5] or []),
+                    "entity_type": r[1],
+                    "alias": r[2],
+                    "normalized_alias": r[3],
+                    "source": r[4],
+                    "source_id": r[5],
+                    "source_item_id": r[6],
+                    "confidence": r[7],
+                    "allowed_principals": list(r[8] or []),
                 }
                 for r in cur.fetchall()
             }
+
+        with self.lock:
+            self.entity_types = entity_types
+            self.relationship_types = relationship_types
+            self.sources = sources
+            self.vertices = vertices
+            self.identity_clusters = identity_clusters
+            self.edges = edges
+            self.aliases = aliases
 
     def persist_vertex(self, v: dict[str, Any]) -> None:
         if self.readonly:
@@ -235,7 +268,7 @@ class PostgresBackedStore(InMemoryStore):
 
 
 def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore:
-    """Create a PostgreSQL-backed store when DSNs are configured, or InMemoryStore in dev/test mode."""
+    """Create a PostgreSQL-backed store when DSNs are configured; fail fast outside dev mode."""
     dsn = settings.pg_ro_dsn if readonly else settings.pg_rw_dsn
     if dsn is not None and dsn.get_secret_value():
         from contextengine.db.postgres import PostgresDatabase
@@ -246,6 +279,10 @@ def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore
             pg_store.load_from_postgres()
             return pg_store
         except Exception as exc:
-            logger.warning("PostgreSQL unavailable (%s); falling back to InMemoryStore", exc)
             db.close()
+            if settings.env.lower() != "dev":
+                raise RuntimeError(
+                    f"Failed to initialize PostgreSQL-backed store in {settings.env!r} mode: {exc}"
+                ) from exc
+            logger.warning("PostgreSQL unavailable in dev mode (%s); falling back to InMemoryStore", exc)
     return InMemoryStore()

@@ -43,7 +43,7 @@ class LinkageLedger:
         kind: str,
         node_a_id: str,
         node_b_id: str | None,
-        ruleset_id: str,
+        ruleset_id: str | None,
         ruleset_version: int,
         field_scores: dict[str, float],
         total_score: float,
@@ -145,80 +145,112 @@ class LinkageLedger:
     ) -> dict[str, Any]:
         if not decided_by.startswith("human:"):
             decided_by = f"human:{decided_by}"
-        item = self.store.review_queue.get(review_id)
-        if item is None:
-            raise KeyError(f"Review item {review_id} not found")
-        if item["status"] != "pending":
-            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
-        now = datetime.now(UTC).isoformat()
-        item["status"] = "accepted"
-        item["resolved_by"] = decided_by
-        item["resolved_at"] = now
-        item["resolution_note"] = note
+        with self.store.lock:
+            item = self.store.review_queue.get(review_id)
+            if item is None:
+                raise KeyError(f"Review item {review_id} not found")
+            if item["status"] != "pending":
+                raise ValueError(f"Review item {review_id} is already {item['status']!r}")
+            now = datetime.now(UTC).isoformat()
+            item["status"] = "accepted"
+            item["resolved_by"] = decided_by
+            item["resolved_at"] = now
+            item["resolution_note"] = note
 
-        prior = self.store.decisions.get(item["decision_id"]) if item.get("decision_id") else None
-        if prior is not None:
-            prior["status"] = "overridden"
+            prior = self.store.decisions.get(item["decision_id"]) if item.get("decision_id") else None
+            if prior is not None:
+                prior["status"] = "overridden"
 
-        new_id = str(uuid.uuid4())
-        node_a = prior["node_a_id"] if prior else (item["mention_id"] or review_id)
-        node_b = target_node_id or (prior.get("node_b_id") if prior else None)
-        if item["kind"] == "pair" and node_b:
-            node_a, node_b = canonical_pair(node_a, node_b)
+            new_id = str(uuid.uuid4())
+            node_a = prior["node_a_id"] if prior else (item["mention_id"] or review_id)
+            node_b = target_node_id or (prior.get("node_b_id") if prior else None)
+            if item["kind"] == "pair" and node_b:
+                node_a, node_b = canonical_pair(node_a, node_b)
 
-        dec = {
-            "decision_id": new_id,
-            "kind": item["kind"],
-            "node_a_id": node_a,
-            "node_b_id": node_b,
-            "mention_id": item.get("mention_id"),
-            "ruleset_id": prior["ruleset_id"] if prior else "manual",
-            "ruleset_version": prior["ruleset_version"] if prior else 1,
-            "field_scores": prior["field_scores"] if prior else {},
-            "total_score": 1.0,
-            "outcome": "human_match",
-            "decided_by": decided_by,
-            "decided_at": now,
-            "status": "active",
-        }
-        self.store.decisions[new_id] = dec
-        item["decision_id"] = new_id
+            dec = {
+                "decision_id": new_id,
+                "kind": item["kind"],
+                "node_a_id": node_a,
+                "node_b_id": node_b,
+                "mention_id": item.get("mention_id"),
+                "ruleset_id": prior["ruleset_id"] if prior else None,
+                "ruleset_version": prior["ruleset_version"] if prior else 1,
+                "field_scores": prior["field_scores"] if prior else {},
+                "total_score": 1.0,
+                "outcome": "human_match",
+                "decided_by": decided_by,
+                "decided_at": now,
+                "status": "active",
+            }
+            self.store.decisions[new_id] = dec
+            item["decision_id"] = new_id
 
-        # If mention review accepted, update mention record and learn alias (FR-025)
-        if item["kind"] == "mention" and item.get("mention_id") and node_b:
-            mention = self.store.mentions.get(item["mention_id"])
-            if mention is not None:
-                mention["linked_node_id"] = node_b
-                mention["link_status"] = "linked"
-                mention["link_score"] = 1.0
-                mention["decision_id"] = new_id
-                target_v = self.store.vertices.get(node_b)
-                if target_v is not None:
-                    norm = mention["surface_text"].strip().lower()
+            # If mention review accepted, create MENTIONS edge, update mention record, and learn alias (FR-025)
+            if item["kind"] == "mention" and item.get("mention_id") and node_b:
+                mention = self.store.mentions.get(item["mention_id"])
+                if mention is not None:
+                    mention["linked_node_id"] = node_b
+                    mention["link_status"] = "linked"
+                    mention["link_score"] = 1.0
+                    mention["decision_id"] = new_id
+                    target_v = self.store.vertices.get(node_b)
                     chunk_v = self.store.vertices.get(mention["chunk_id"], {})
-                    self.store.aliases[(node_b, norm)] = {
-                        "node_id": node_b,
-                        "entity_type": target_v["entity_type"],
-                        "alias": mention["surface_text"].strip(),
-                        "normalized_alias": norm,
-                        "source": "confirmed_mention",
-                        "source_item_id": mention.get("source_item_id", ""),
-                        "allowed_principals": list(chunk_v.get("allowed_principals", [])),
-                    }
-        elif item["kind"] == "pair" and node_b:
-            from contextengine.linkage.clusters import ClusterManager
+                    chunk_acls = list(chunk_v.get("allowed_principals", []))
+                    if target_v is not None:
+                        from contextengine.mapping.engine import derive_edge_id
 
-            ClusterManager(self.store).upsert_same_as_edge(
-                node_a,
-                node_b,
-                decision_id=new_id,
-                score=1.0,
-                outcome="human_match",
-                ruleset_id=dec["ruleset_id"],
-                ruleset_version=dec["ruleset_version"],
-                decided_at=now,
-            )
-        return dec
+                        edge_id = derive_edge_id(
+                            "MENTIONS", mention["chunk_id"], node_b, discriminator=item["mention_id"]
+                        )
+                        self.store.edges[edge_id] = {
+                            "edge_id": edge_id,
+                            "edge_type": "MENTIONS",
+                            "from_node_id": mention["chunk_id"],
+                            "to_node_id": node_b,
+                            "origin": "extracted",
+                            "properties": {
+                                "mention_id": item["mention_id"],
+                                "span_start": mention.get("span_start", 0),
+                                "span_end": mention.get("span_end", 0),
+                                "link_score": 1.0,
+                            },
+                            "confidence": mention.get("extraction_confidence", 1.0),
+                            "source_id": chunk_v.get("source_id"),
+                            "source_item_id": mention.get("source_item_id", ""),
+                            "mapping_id": None,
+                            "mapping_version": None,
+                            "extraction_version": mention.get("extraction_version"),
+                            "decision_id": new_id,
+                            "allowed_principals": chunk_acls,
+                            "updated_at": now,
+                        }
+                        norm = mention["surface_text"].strip().lower()
+                        existing_alias = self.store.aliases.get((node_b, norm))
+                        if existing_alias is None:
+                            self.store.aliases[(node_b, norm)] = {
+                                "node_id": node_b,
+                                "entity_type": target_v["entity_type"],
+                                "alias": mention["surface_text"].strip(),
+                                "normalized_alias": norm,
+                                "source": "confirmed_mention",
+                                "source_id": chunk_v.get("source_id"),
+                                "source_item_id": mention.get("source_item_id", ""),
+                                "allowed_principals": chunk_acls,
+                            }
+            elif item["kind"] == "pair" and node_b:
+                from contextengine.linkage.clusters import ClusterManager
+
+                ClusterManager(self.store).upsert_same_as_edge(
+                    node_a,
+                    node_b,
+                    decision_id=new_id,
+                    score=1.0,
+                    outcome="human_match",
+                    ruleset_id=dec["ruleset_id"] or "manual",
+                    ruleset_version=dec["ruleset_version"],
+                    decided_at=now,
+                )
+            return dec
 
     def reject_review(
         self,
@@ -229,57 +261,79 @@ class LinkageLedger:
     ) -> dict[str, Any]:
         if not decided_by.startswith("human:"):
             decided_by = f"human:{decided_by}"
-        item = self.store.review_queue.get(review_id)
-        if item is None:
-            raise KeyError(f"Review item {review_id} not found")
-        if item["status"] != "pending":
-            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
-        if item["status"] != "pending":
-            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
-        now = datetime.now(UTC).isoformat()
-        item["status"] = "rejected"
-        item["resolved_by"] = decided_by
-        item["resolved_at"] = now
-        item["resolution_note"] = note
+        with self.store.lock:
+            item = self.store.review_queue.get(review_id)
+            if item is None:
+                raise KeyError(f"Review item {review_id} not found")
+            if item["status"] != "pending":
+                raise ValueError(f"Review item {review_id} is already {item['status']!r}")
+            now = datetime.now(UTC).isoformat()
+            item["status"] = "rejected"
+            item["resolved_by"] = decided_by
+            item["resolved_at"] = now
+            item["resolution_note"] = note
 
-        prior = self.store.decisions.get(item["decision_id"]) if item.get("decision_id") else None
-        if prior is not None:
-            prior["status"] = "overridden"
+            prior = self.store.decisions.get(item["decision_id"]) if item.get("decision_id") else None
+            if prior is not None:
+                prior["status"] = "overridden"
 
-        new_id = str(uuid.uuid4())
-        dec = {
-            "decision_id": new_id,
-            "kind": item["kind"],
-            "node_a_id": prior["node_a_id"] if prior else (item["mention_id"] or review_id),
-            "node_b_id": prior.get("node_b_id") if prior else None,
-            "mention_id": item.get("mention_id"),
-            "ruleset_id": prior["ruleset_id"] if prior else "manual",
-            "ruleset_version": prior["ruleset_version"] if prior else 1,
-            "field_scores": prior["field_scores"] if prior else {},
-            "total_score": 0.0,
-            "outcome": "human_non_match",
-            "decided_by": decided_by,
-            "decided_at": now,
-            "status": "active",
-        }
-        self.store.decisions[new_id] = dec
-        item["decision_id"] = new_id
-        if item["kind"] == "mention" and item.get("mention_id"):
-            mention = self.store.mentions.get(item["mention_id"])
-            if mention is not None:
-                mention["link_status"] = "rejected"
-                mention["linked_node_id"] = None
-                mention["decision_id"] = new_id
-        return dec
+            new_id = str(uuid.uuid4())
+            node_a = prior["node_a_id"] if prior else (item["mention_id"] or review_id)
+            node_b = prior.get("node_b_id") if prior else None
+            dec = {
+                "decision_id": new_id,
+                "kind": item["kind"],
+                "node_a_id": node_a,
+                "node_b_id": node_b,
+                "mention_id": item.get("mention_id"),
+                "ruleset_id": prior["ruleset_id"] if prior else None,
+                "ruleset_version": prior["ruleset_version"] if prior else 1,
+                "field_scores": prior["field_scores"] if prior else {},
+                "total_score": 0.0,
+                "outcome": "human_non_match",
+                "decided_by": decided_by,
+                "decided_at": now,
+                "status": "active",
+            }
+            self.store.decisions[new_id] = dec
+            item["decision_id"] = new_id
+            if item["kind"] == "mention" and item.get("mention_id"):
+                mention = self.store.mentions.get(item["mention_id"])
+                if mention is not None:
+                    mention["link_status"] = "rejected"
+                    mention["linked_node_id"] = None
+                    mention["decision_id"] = new_id
+            elif item["kind"] == "pair" and node_b:
+                from contextengine.linkage.clusters import ClusterManager
+
+                ClusterManager(self.store).remove_same_as_edge(node_a, node_b)
+            return dec
 
     def undo_decision(self, decision_id: str, *, decided_by: str, note: str | None = None) -> dict[str, Any]:
         if not decided_by.startswith("human:"):
             decided_by = f"human:{decided_by}"
-        dec = self.store.decisions.get(decision_id)
-        if dec is None:
-            raise KeyError(f"Decision {decision_id} not found")
-        dec["status"] = "overridden"
-        dec["undone_by"] = decided_by
-        dec["undone_at"] = datetime.now(UTC).isoformat()
-        dec["undo_note"] = note
-        return dec
+        with self.store.lock:
+            dec = self.store.decisions.get(decision_id)
+            if dec is None:
+                raise KeyError(f"Decision {decision_id} not found")
+            dec["status"] = "overridden"
+            dec["undone_by"] = decided_by
+            dec["undone_at"] = datetime.now(UTC).isoformat()
+            dec["undo_note"] = note
+
+            if dec.get("kind") == "pair" and dec.get("node_a_id") and dec.get("node_b_id"):
+                from contextengine.linkage.clusters import ClusterManager
+
+                ClusterManager(self.store).remove_same_as_edge(dec["node_a_id"], dec["node_b_id"])
+            elif dec.get("kind") == "mention" and dec.get("mention_id"):
+                for eid in [
+                    eid
+                    for eid, e in self.store.edges.items()
+                    if e.get("decision_id") == decision_id and e["edge_type"] == "MENTIONS"
+                ]:
+                    self.store.edges.pop(eid, None)
+                mention = self.store.mentions.get(dec["mention_id"])
+                if mention is not None:
+                    mention["link_status"] = "unlinked"
+                    mention["linked_node_id"] = None
+            return dec

@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -19,41 +20,79 @@ from contextengine.registry.models import (
     SourceSpec,
 )
 
-_SENSITIVE_KEY_TOKENS = ("password", "secret", "token", "api_key", "apikey", "private_key", "credential")
+_SENSITIVE_KEY_TOKENS = ("password", "passwd", "secret", "token", "apikey", "privatekey", "credential", "auth")
 _ALLOWED_SECRET_REF_PREFIXES = ("env://", "vault://", "secret://")
 
 
-def validate_no_raw_secrets(config: dict[str, Any], path: str = "") -> None:
-    """Reject literal secret values in source config; require env:// or vault:// references."""
-    for key, val in config.items():
-        full_key = f"{path}.{key}" if path else str(key)
-        key_lower = str(key).lower()
-        if isinstance(val, dict):
-            validate_no_raw_secrets(val, full_key)
-        elif isinstance(val, str) and any(tok in key_lower for tok in _SENSITIVE_KEY_TOKENS):
-            stripped = val.strip()
-            if stripped and not stripped.startswith(_ALLOWED_SECRET_REF_PREFIXES):
+def _normalize_key(key: str) -> str:
+    return str(key).lower().replace("_", "").replace("-", "")
+
+
+def _has_embedded_uri_password(val: str) -> bool:
+    if "://" not in val:
+        return False
+    try:
+        return bool(urlsplit(val).password)
+    except ValueError:
+        return False
+
+
+def validate_no_raw_secrets(config: Any, path: str = "") -> None:
+    """Reject literal secret values (including in lists/tuples and URI passwords); require env:// or vault://."""
+    if isinstance(config, dict):
+        for key, val in config.items():
+            full_key = f"{path}.{key}" if path else str(key)
+            key_norm = _normalize_key(str(key))
+            if isinstance(val, (dict, list, tuple)):
+                validate_no_raw_secrets(val, full_key)
+            elif isinstance(val, str):
+                stripped = val.strip()
+                if _has_embedded_uri_password(stripped):
+                    raise SchemaValidationError(
+                        f"URI with embedded password rejected at source config key {full_key!r}; "
+                        "use an env:// or vault:// reference instead."
+                    )
+                if any(tok in key_norm for tok in _SENSITIVE_KEY_TOKENS):
+                    if stripped and not stripped.startswith(_ALLOWED_SECRET_REF_PREFIXES):
+                        raise SchemaValidationError(
+                            f"Raw credential value rejected at source config key {full_key!r}; "
+                            "use an env:// or vault:// reference instead."
+                        )
+    elif isinstance(config, (list, tuple)):
+        for idx, item in enumerate(config):
+            item_path = f"{path}[{idx}]"
+            if isinstance(item, (dict, list, tuple)):
+                validate_no_raw_secrets(item, item_path)
+            elif isinstance(item, str) and _has_embedded_uri_password(item.strip()):
                 raise SchemaValidationError(
-                    f"Raw credential value rejected at source config key {full_key!r}; "
-                    f"use an env:// or vault:// reference instead."
+                    f"URI with embedded password rejected at source config key {item_path!r}; "
+                    "use an env:// or vault:// reference instead."
                 )
 
 
-def redact_source_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of source config with sensitive keys redacted for safe display."""
-    redacted: dict[str, Any] = {}
-    for key, val in config.items():
-        key_lower = str(key).lower()
-        if isinstance(val, dict):
-            redacted[key] = redact_source_config(val)
-        elif any(tok in key_lower for tok in _SENSITIVE_KEY_TOKENS):
-            if isinstance(val, str) and val.strip().startswith(_ALLOWED_SECRET_REF_PREFIXES):
-                redacted[key] = val
+def redact_source_config(config: Any) -> Any:
+    """Return a copy of source config with sensitive keys and URI passwords redacted for safe display."""
+    if isinstance(config, dict):
+        redacted: dict[str, Any] = {}
+        for key, val in config.items():
+            key_norm = _normalize_key(str(key))
+            if isinstance(val, (dict, list, tuple)):
+                redacted[key] = redact_source_config(val)
+            elif isinstance(val, str) and _has_embedded_uri_password(val.strip()):
+                redacted[key] = "***REDACTED_URI***"
+            elif any(tok in key_norm for tok in _SENSITIVE_KEY_TOKENS):
+                if isinstance(val, str) and val.strip().startswith(_ALLOWED_SECRET_REF_PREFIXES):
+                    redacted[key] = val
+                else:
+                    redacted[key] = "***REDACTED***"
             else:
-                redacted[key] = "***REDACTED***"
-        else:
-            redacted[key] = val
-    return redacted
+                redacted[key] = val
+        return redacted
+    if isinstance(config, list):
+        return [redact_source_config(x) for x in config]
+    if isinstance(config, str) and _has_embedded_uri_password(config.strip()):
+        return "***REDACTED_URI***"
+    return config
 
 
 class SchemaValidationError(ValueError):
@@ -75,37 +114,38 @@ class RegistryStore:
         activate: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        existing = [e for e in self.store.entity_types if e["name"] == spec.name]
-        version = max((e["version"] for e in existing), default=0) + 1
-        active = next((e for e in existing if e["status"] == "active"), None)
-        if active is not None:
-            self._check_non_breaking_entity_change(active, spec)
+        with self.store.lock:
+            existing = [e for e in self.store.entity_types if e["name"] == spec.name]
+            version = max((e["version"] for e in existing), default=0) + 1
+            active = next((e for e in existing if e["status"] == "active"), None)
+            if active is not None:
+                self._check_non_breaking_entity_change(active, spec)
 
-        status = "active" if activate else "draft"
-        record = {
-            "id": str(uuid.uuid4()),
-            "name": spec.name,
-            "version": version,
-            "status": status,
-            "attributes": [a.model_dump() for a in spec.attributes],
-            "key_fields": list(spec.key_fields),
-            "aliases": list(spec.aliases),
-            "extraction_guidance": spec.extraction_guidance,
-            "examples": list(spec.examples),
-            "survivorship": spec.survivorship.model_dump(),
-            "created_at": datetime.now(UTC).isoformat(),
-            "created_by": created_by,
-        }
-        if dry_run:
+            status = "active" if activate else "draft"
+            record = {
+                "id": str(uuid.uuid4()),
+                "name": spec.name,
+                "version": version,
+                "status": status,
+                "attributes": [a.model_dump() for a in spec.attributes],
+                "key_fields": list(spec.key_fields),
+                "aliases": list(spec.aliases),
+                "extraction_guidance": spec.extraction_guidance,
+                "examples": list(spec.examples),
+                "survivorship": spec.survivorship.model_dump(),
+                "created_at": datetime.now(UTC).isoformat(),
+                "created_by": created_by,
+            }
+            if dry_run:
+                return record
+
+            if activate:
+                for e in existing:
+                    if e["status"] == "active":
+                        e["status"] = "deprecated"
+                self.store.age_vlabels.add(spec.name)
+            self.store.entity_types.append(record)
             return record
-
-        if activate:
-            for e in existing:
-                if e["status"] == "active":
-                    e["status"] = "deprecated"
-            self.store.age_vlabels.add(spec.name)
-        self.store.entity_types.append(record)
-        return record
 
     def update_entity_type(
         self,

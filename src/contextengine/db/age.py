@@ -77,9 +77,15 @@ class AgeGraphClient:
             cursor.execute("SAVEPOINT sp_create_vlabel")
             try:
                 cursor.execute("SELECT ag_catalog.create_vlabel(%s, %s)", (self.graph_name, safe_label))
-                cursor.execute("RELEASE SAVEPOINT sp_create_vlabel")
-            except Exception:
-                cursor.execute("ROLLBACK TO SAVEPOINT sp_create_vlabel")
+            except Exception as exc:
+                sqlstate = getattr(exc, "sqlstate", None)
+                if sqlstate == "42P07" or "already exists" in str(exc).lower():
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_vlabel")
+                else:
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_vlabel")
+                    cursor.execute("RELEASE SAVEPOINT sp_create_vlabel")
+                    raise
+            cursor.execute("RELEASE SAVEPOINT sp_create_vlabel")
 
     def ensure_elabel(self, cursor: Any, label: str) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="edge label")
@@ -97,9 +103,15 @@ class AgeGraphClient:
             cursor.execute("SAVEPOINT sp_create_elabel")
             try:
                 cursor.execute("SELECT ag_catalog.create_elabel(%s, %s)", (self.graph_name, safe_label))
-                cursor.execute("RELEASE SAVEPOINT sp_create_elabel")
-            except Exception:
-                cursor.execute("ROLLBACK TO SAVEPOINT sp_create_elabel")
+            except Exception as exc:
+                sqlstate = getattr(exc, "sqlstate", None)
+                if sqlstate == "42P07" or "already exists" in str(exc).lower():
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_elabel")
+                else:
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_elabel")
+                    cursor.execute("RELEASE SAVEPOINT sp_create_elabel")
+                    raise
+            cursor.execute("RELEASE SAVEPOINT sp_create_elabel")
 
     def execute_cypher(
         self,

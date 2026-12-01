@@ -44,30 +44,34 @@ class IcebergSourceConnector:
         self.aws_session_token = aws_session_token
         self.allowed_principals = list(allowed_principals) if allowed_principals is not None else []
         self._catalog: Any = None
+        import threading
+
+        self._catalog_lock = threading.Lock()
 
     def _load_catalog(self) -> Any:
-        if self._catalog is not None:
-            return self._catalog
-        from pyiceberg.catalog import load_catalog
+        with self._catalog_lock:
+            if self._catalog is not None:
+                return self._catalog
+            from pyiceberg.catalog import load_catalog
 
-        props: dict[str, Any] = {
-            "type": "rest",
-            "uri": self.lakekeeper_uri,
-            "warehouse": self.warehouse,
-        }
-        if self.s3_endpoint:
-            props["s3.endpoint"] = self.s3_endpoint
-            props["s3.path-style-access"] = "true"
-        if self.s3_region:
-            props["s3.region"] = self.s3_region
-        if self.aws_access_key_id:
-            props["s3.access-key-id"] = self.aws_access_key_id
-        if self.aws_secret_access_key:
-            props["s3.secret-access-key"] = self.aws_secret_access_key
-        if self.aws_session_token:
-            props["s3.session-token"] = self.aws_session_token
-        self._catalog = load_catalog(self.source_name, **props)
-        return self._catalog
+            props: dict[str, Any] = {
+                "type": "rest",
+                "uri": self.lakekeeper_uri,
+                "warehouse": self.warehouse,
+            }
+            if self.s3_endpoint:
+                props["s3.endpoint"] = self.s3_endpoint
+                props["s3.path-style-access"] = "true"
+            if self.s3_region:
+                props["s3.region"] = self.s3_region
+            if self.aws_access_key_id:
+                props["s3.access-key-id"] = self.aws_access_key_id
+            if self.aws_secret_access_key:
+                props["s3.secret-access-key"] = self.aws_secret_access_key
+            if self.aws_session_token:
+                props["s3.session-token"] = self.aws_session_token
+            self._catalog = load_catalog(self.source_name, **props)
+            return self._catalog
 
     def test_connection(self) -> bool:
         catalog = self._load_catalog()
@@ -84,8 +88,13 @@ class IcebergSourceConnector:
             return None
         rows: list[dict[str, Any]] = []
         reader = tbl.scan().to_arrow_batch_reader()
-        for batch in reader:
-            rows.extend(batch.to_pylist())
+        try:
+            for batch in reader:
+                rows.extend(batch.to_pylist())
+        finally:
+            close_fn = getattr(reader, "close", None)
+            if callable(close_fn):
+                close_fn()
         return TabularBatch(
             source_name=self.source_name,
             table=self.table,

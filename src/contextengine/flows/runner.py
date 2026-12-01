@@ -55,20 +55,21 @@ class SyncRunner:
         self.mention_linker = MentionLinker(db_pool)
         self.acl_sync = AclSyncManager(
             db_pool,
-            on_acl_change=lambda _sid, item_id, principals: self.lancedb.update_item_acl(
-                item_id, principals
+            on_acl_change=lambda sid, item_id, principals: self.lancedb.update_item_acl(
+                item_id, principals, source_id=sid
             ),
         )
 
     def _sync_tabular_batch(self, source_rec: dict[str, Any], batch: TabularBatch, stats: SyncStats) -> None:
-        active_mappings = [
-            m
-            for m in self.store.mappings
-            if m["status"] == "active"
-            and m["spec"].get("source") == source_rec["name"]
-            and m["spec"].get("table") == batch.table
-        ]
-        existing_ids = set(self.store.vertices.keys())
+        with self.store.lock:
+            active_mappings = [
+                m
+                for m in self.store.mappings
+                if m["status"] == "active"
+                and m["spec"].get("source") == source_rec["name"]
+                and m["spec"].get("table") == batch.table
+            ]
+            existing_ids = set(self.store.vertices.keys())
         for m in active_mappings:
             spec = MappingSpec.model_validate(m["spec"])
             proj = self.mapping_engine.project_rows(
@@ -96,7 +97,9 @@ class SyncRunner:
         self, source_rec: dict[str, Any], item: UnstructuredItem, stats: SyncStats
     ) -> None:
         if item.deleted:
-            stats.chunks_deleted += self.lancedb.delete_by_source_item(item.source_item_id)
+            stats.chunks_deleted += self.lancedb.delete_by_source_item(
+                item.source_item_id, source_id=source_rec["id"]
+            )
             self.mention_linker.cleanup_source_item(item.source_item_id)
             return
 
@@ -114,6 +117,8 @@ class SyncRunner:
             self._sync_tabular_batch(source_rec, batch, stats)
 
         # Stage all embeddings & extractions BEFORE mutating graph or LanceDB (FR-057 atomicity)
+        from dataclasses import replace
+
         staged: list[tuple[ChunkRecord, Any, str]] = []
         active_chunk_ids: set[str] = set()
         for idx, (structure_path, text) in enumerate(item.sections):
@@ -122,7 +127,9 @@ class SyncRunner:
             existing_chunk = self.lancedb.get_chunk(chunk_id)
             if existing_chunk is not None and existing_chunk.text == text:
                 if existing_chunk.allowed_principals != sorted(set(item.allowed_principals)):
-                    existing_chunk.allowed_principals = sorted(set(item.allowed_principals))
+                    self.lancedb.update_item_acl(
+                        item.source_item_id, item.allowed_principals, source_id=source_rec["id"]
+                    )
                     stats.chunks_written += 1
                 continue
 
@@ -159,23 +166,25 @@ class SyncRunner:
         with self.store.lock:
             for chunk, payload, ext_ver in staged:
                 link_out = self.mention_linker.link_chunk_extraction(chunk, payload, ext_ver)
-                chunk.linked_entity_ids = link_out.linked_entity_ids
-                chunk.linked_cluster_ids = link_out.linked_cluster_ids
-                chunk.linked_entity_types = link_out.linked_entity_types
+                updated_chunk = replace(
+                    chunk,
+                    linked_entity_ids=link_out.linked_entity_ids,
+                    linked_cluster_ids=link_out.linked_cluster_ids,
+                    linked_entity_types=link_out.linked_entity_types,
+                )
                 stats.mentions_linked += link_out.mentions_linked
                 stats.mentions_queued += link_out.mentions_queued
-                chunks_to_upsert.append(chunk)
+                chunks_to_upsert.append(updated_chunk)
 
         if chunks_to_upsert:
             stats.chunks_written += self.lancedb.upsert_chunks(chunks_to_upsert)
 
-        # Prune trailing chunks if document shrank
-        for old_chunk in self.lancedb.find_by_source_item(item.source_item_id):
-            if old_chunk.chunk_id not in active_chunk_ids:
-                self.lancedb.delete_by_source_item(item.source_item_id)
-                if chunks_to_upsert:
-                    self.lancedb.upsert_chunks(chunks_to_upsert)
-                break
+        # Prune ONLY trailing stale chunks if document shrank (never wipe unchanged chunks — SYS-03)
+        existing_for_item = self.lancedb.list_chunks(item.source_item_id, source_id=source_rec["id"])
+        stale_ids = [c.chunk_id for c in existing_for_item if c.chunk_id not in active_chunk_ids]
+        if stale_ids:
+            stats.chunks_deleted += self.lancedb.delete_chunks(stale_ids)
+            self.mention_linker.cleanup_chunks(stale_ids)
 
     def run(self, source_name: str | None = None) -> SyncStats:
         stats = SyncStats()

@@ -93,22 +93,28 @@ def create_http_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        yield
-        for res in closeables or []:
-            close_fn = getattr(res, "close", None)
-            if callable(close_fn):
-                close_fn()
-        if service.gateway is not None:
-            service.gateway.close()
-        service.lancedb.close()
+        try:
+            yield
+        finally:
+            targets: list[Any] = list(closeables or [])
+            if service.gateway is not None:
+                targets.append(service.gateway)
+            targets.append(service.lancedb)
+            for res in targets:
+                close_fn = getattr(res, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     app = FastAPI(title="Kubo Context Engine Query API", version="0.1.0", lifespan=lifespan)
 
     @app.exception_handler(AuthError)
-    async def _handle_auth_error(_request: Request, exc: AuthError) -> JSONResponse:
+    async def _handle_auth_error(_request: Request, _exc: AuthError) -> JSONResponse:
         return JSONResponse(
             status_code=401,
-            content={"error": {"code": "FORBIDDEN", "message": str(exc)}},
+            content={"error": {"code": "FORBIDDEN", "message": "Authentication required"}},
             headers={"WWW-Authenticate": "Bearer"},
         )
 

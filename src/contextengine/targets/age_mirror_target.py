@@ -36,6 +36,26 @@ class AgeMirrorTarget:
         prune_missing_for_mapping: bool = True,
     ) -> WriteStats:
         """Idempotently upsert projected vertices/edges and prune removed rows for the same mapping."""
+        with self.store.lock:
+            return self._upsert_projection_locked(
+                source_id=source_id,
+                mapping_id=mapping_id,
+                mapping_version=mapping_version,
+                nodes=nodes,
+                edges=edges,
+                prune_missing_for_mapping=prune_missing_for_mapping,
+            )
+
+    def _upsert_projection_locked(
+        self,
+        *,
+        source_id: str,
+        mapping_id: str,
+        mapping_version: int,
+        nodes: list[ProjectedVertex],
+        edges: list[ProjectedEdge],
+        prune_missing_for_mapping: bool = True,
+    ) -> WriteStats:
         stats = WriteStats()
         now = datetime.now(UTC).isoformat()
         incoming_node_ids = {n.node_id for n in nodes}
@@ -48,6 +68,7 @@ class AgeMirrorTarget:
                 prov[k] = [
                     {
                         "value": val,
+                        "source_id": source_id,
                         "source_item_id": node.source_item_id,
                         "origin": node.origin,
                         "updated_at": now,

@@ -245,42 +245,47 @@ class PostgresSqlLinkageEngine:
         res.candidates_evaluated = len(candidates)
 
         for a_id, b_id in candidates:
-            if self.ledger.has_human_decision("pair", a_id, b_id):
-                res.skipped_human_override += 1
-                continue
-            va = self.store.vertices.get(a_id)
-            vb = self.store.vertices.get(b_id)
-            if va is None or vb is None:
-                continue
-            breakdown = self.score_pair(ruleset, va, vb)
-            dec, review = self.ledger.record_rule_decision(
-                kind="pair",
-                node_a_id=a_id,
-                node_b_id=b_id,
-                ruleset_id=ruleset.id or ruleset.name,
-                ruleset_version=ruleset.version,
-                field_scores=breakdown.field_scores,
-                total_score=breakdown.total_score,
-                outcome=breakdown.outcome,
-            )
-            if breakdown.outcome == "match" and dec is not None:
-                self.clusters.upsert_same_as_edge(
-                    a_id,
-                    b_id,
-                    decision_id=dec["decision_id"],
-                    score=breakdown.total_score,
-                    outcome=breakdown.outcome,
-                    ruleset_id=ruleset.id or ruleset.name,
+            with self.store.lock:
+                if self.ledger.has_human_decision("pair", a_id, b_id):
+                    res.skipped_human_override += 1
+                    continue
+                va = self.store.vertices.get(a_id)
+                vb = self.store.vertices.get(b_id)
+                if va is None or vb is None:
+                    continue
+                breakdown = self.score_pair(ruleset, va, vb)
+                dec, review = self.ledger.record_rule_decision(
+                    kind="pair",
+                    node_a_id=a_id,
+                    node_b_id=b_id,
+                    ruleset_id=ruleset.id or None,
                     ruleset_version=ruleset.version,
-                    decided_at=dec["decided_at"],
+                    field_scores=breakdown.field_scores,
+                    total_score=breakdown.total_score,
+                    outcome=breakdown.outcome,
                 )
-                res.matches_created += 1
-            elif breakdown.outcome == "possible" and review is not None:
-                self.clusters.remove_same_as_edge(a_id, b_id)
-                res.possible_queued += 1
-            else:
-                self.clusters.remove_same_as_edge(a_id, b_id)
-                res.non_matches += 1
+                if dec is None:
+                    res.skipped_human_override += 1
+                    continue
+                if breakdown.outcome == "match":
+                    self.clusters.upsert_same_as_edge(
+                        a_id,
+                        b_id,
+                        decision_id=dec["decision_id"],
+                        score=breakdown.total_score,
+                        outcome=breakdown.outcome,
+                        ruleset_id=ruleset.id or ruleset.name,
+                        ruleset_version=ruleset.version,
+                        decided_at=dec["decided_at"],
+                    )
+                    res.matches_created += 1
+                elif breakdown.outcome == "possible":
+                    self.clusters.remove_same_as_edge(a_id, b_id)
+                    if review is not None:
+                        res.possible_queued += 1
+                else:
+                    self.clusters.remove_same_as_edge(a_id, b_id)
+                    res.non_matches += 1
         return res
 
     def test_ruleset(
