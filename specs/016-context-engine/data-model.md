@@ -100,6 +100,7 @@ Updated in the **same PostgreSQL transaction** as `ag_catalog.cypher(...)` write
   - `alias TEXT NOT NULL` (trigram GIN index)
   - `normalized_alias TEXT NOT NULL` (B-tree index on `(entity_type, normalized_alias)`)
   - `source TEXT NOT NULL` (`mapping | schema | confirmed_mention | manual`)
+  - `allowed_principals TEXT[] NOT NULL DEFAULT '{}'` (GIN indexed; fail-closed ACL scope enforced by RLS and query layer)
   - `UNIQUE (node_id, normalized_alias)`
 
 - **`graph_mirror.identity_cluster`**

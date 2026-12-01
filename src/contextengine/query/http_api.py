@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, Request, Response
+from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
 
@@ -70,49 +73,76 @@ class GraphQueryRequest(BaseModel):
     raw_query: str | None = None
 
 
-def create_http_app(service: QueryService, verifier: OIDCVerifier) -> FastAPI:
+_ERROR_STATUS_MAP: dict[str, int] = {
+    "FORBIDDEN": 403,
+    "LIMIT_EXCEEDED": 429,
+    "TIMEOUT": 504,
+    "UNKNOWN_ENTITY_TYPE": 400,
+    "INVALID_QUERY": 400,
+    "AMBIGUOUS_ENTITY": 400,
+}
+
+
+def create_http_app(
+    service: QueryService,
+    verifier: OIDCVerifier,
+    *,
+    closeables: list[Any] | None = None,
+) -> FastAPI:
     """Create the read-only FastAPI application enforcing OIDC Bearer JWTs on /v1/*."""
-    app = FastAPI(title="Kubo Context Engine Query API", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        for res in closeables or []:
+            close_fn = getattr(res, "close", None)
+            if callable(close_fn):
+                close_fn()
+        if service.gateway is not None:
+            service.gateway.close()
+        service.lancedb.close()
+
+    app = FastAPI(title="Kubo Context Engine Query API", version="0.1.0", lifespan=lifespan)
+
+    @app.exception_handler(AuthError)
+    async def _handle_auth_error(_request: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=401,
+            content={"error": {"code": "FORBIDDEN", "message": str(exc)}},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    @app.exception_handler(QueryError)
+    async def _handle_query_error(_request: Request, exc: QueryError) -> JSONResponse:
+        status = _ERROR_STATUS_MAP.get(exc.code, 400)
+        return JSONResponse(status_code=status, content=exc.to_dict())
 
     def require_principal(authorization: str | None = Header(default=None)) -> VerifiedPrincipal:
-        try:
-            return verifier.verify_bearer_header(authorization)
-        except AuthError as exc:
-            raise HTTPException(
-                status_code=401,
-                detail={"error": {"code": "FORBIDDEN", "message": str(exc)}},
-            ) from exc
-
-    def _run(fn: Any) -> dict[str, Any]:
-        try:
-            return fn().to_dict()
-        except QueryError as exc:
-            status = 403 if exc.code == "FORBIDDEN" else 400
-            raise HTTPException(status_code=status, detail=exc.to_dict()) from exc
+        return verifier.verify_bearer_header(authorization)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
+    async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     @app.get("/metrics")
-    def metrics() -> Response:
+    async def metrics() -> Response:
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/ontology")
     def get_ontology(principal: VerifiedPrincipal = Depends(require_principal)) -> dict[str, Any]:
-        return _run(lambda: service.describe_ontology(principal=principal))
+        return service.describe_ontology(principal=principal).to_dict()
 
     @app.post("/v1/search")
     def post_search(
         body: SearchRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.search_context(principal=principal, **body.model_dump()))
+        return service.search_context(principal=principal, **body.model_dump()).to_dict()
 
     @app.post("/v1/entities/search")
     def post_entities_search(
         body: EntitySearchRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.find_entities(principal=principal, **body.model_dump()))
+        return service.find_entities(principal=principal, **body.model_dump()).to_dict()
 
     @app.get("/v1/entities/{entity_id}")
     def get_entity(
@@ -121,35 +151,33 @@ def create_http_app(service: QueryService, verifier: OIDCVerifier) -> FastAPI:
         mentions_limit: int = 10,
         principal: VerifiedPrincipal = Depends(require_principal),
     ) -> dict[str, Any]:
-        return _run(
-            lambda: service.get_entity(
-                principal=principal, entity_id=entity_id, view=view, mentions_limit=mentions_limit
-            )
-        )
+        return service.get_entity(
+            principal=principal, entity_id=entity_id, view=view, mentions_limit=mentions_limit
+        ).to_dict()
 
     @app.post("/v1/graph/neighbors")
     def post_neighbors(
         body: NeighborsRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.neighbors(principal=principal, **body.model_dump()))
+        return service.neighbors(principal=principal, **body.model_dump()).to_dict()
 
     @app.post("/v1/graph/paths")
     def post_paths(
         body: PathsRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.find_paths(principal=principal, **body.model_dump()))
+        return service.find_paths(principal=principal, **body.model_dump()).to_dict()
 
     @app.post("/v1/context")
     def post_context(
         body: ContextRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.get_context(principal=principal, **body.model_dump()))
+        return service.get_context(principal=principal, **body.model_dump()).to_dict()
 
     @app.post("/v1/graph/query")
     def post_graph_query(
         body: GraphQueryRequest, principal: VerifiedPrincipal = Depends(require_principal)
     ) -> dict[str, Any]:
-        return _run(lambda: service.run_graph_query(principal=principal, **body.model_dump()))
+        return service.run_graph_query(principal=principal, **body.model_dump()).to_dict()
 
     @app.get("/v1/provenance/{target_kind}/{target_id}")
     def get_provenance(
@@ -157,10 +185,8 @@ def create_http_app(service: QueryService, verifier: OIDCVerifier) -> FastAPI:
         target_id: str,
         principal: VerifiedPrincipal = Depends(require_principal),
     ) -> dict[str, Any]:
-        return _run(
-            lambda: service.explain_provenance(
-                principal=principal, target_id=target_id, target_kind=target_kind
-            )
-        )
+        return service.explain_provenance(
+            principal=principal, target_id=target_id, target_kind=target_kind
+        ).to_dict()
 
     return app

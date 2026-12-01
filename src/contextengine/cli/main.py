@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -10,9 +11,10 @@ import typer
 
 from contextengine.acl.auth import OIDCVerifier, VerifiedPrincipal
 from contextengine.config import Settings
-from contextengine.db.backend import InMemoryStore
+from contextengine.db.backend import InMemoryStore, create_store
 from contextengine.db.postgres import PostgresDatabase
 from contextengine.eval.harness import EvalHarness
+from contextengine.gateway.client import AIGatewayClient
 from contextengine.linkage.clusters import ClusterManager
 from contextengine.linkage.interface import LinkageRulesetSpec
 from contextengine.linkage.ledger import LinkageLedger
@@ -26,7 +28,7 @@ from contextengine.registry.models import (
     RelationshipTypeSpec,
     SourceSpec,
 )
-from contextengine.registry.store import RegistryStore, SchemaValidationError
+from contextengine.registry.store import RegistryStore, SchemaValidationError, redact_source_config
 from contextengine.targets.lancedb_target import LanceDBTarget
 
 app = typer.Typer(name="kubo-ctx", help="Kubo Context Engine CLI", no_args_is_help=True)
@@ -37,9 +39,14 @@ source_app = typer.Typer(help="Manage data sources")
 mapping_app = typer.Typer(help="Manage relational-to-graph mappings")
 extract_app = typer.Typer(help="Preview, test, and run unstructured extraction")
 linkage_app = typer.Typer(help="Manage record linkage rulesets, reviews, and clusters")
+linkage_review_app = typer.Typer(help="Inspect and adjudicate linkage review queue")
+linkage_cluster_app = typer.Typer(help="Inspect identity clusters")
 sync_app = typer.Typer(help="Run and monitor CocoIndex incremental sync")
 query_app = typer.Typer(help="Query context graph & unstructured chunks (mirrors MCP tools)")
 eval_app = typer.Typer(help="Run and compare retrieval evaluation sets")
+
+linkage_app.add_typer(linkage_review_app, name="review")
+linkage_app.add_typer(linkage_cluster_app, name="cluster")
 
 app.add_typer(db_app, name="db")
 app.add_typer(entity_type_app, name="entity-type")
@@ -73,6 +80,17 @@ def _principal_from_as(as_user: str) -> VerifiedPrincipal:
     if "@" in email:
         principals.append(f"domain:{email.split('@', 1)[1]}")
     return VerifiedPrincipal(user_id=email, email=email, principals=tuple(sorted(set(principals))))
+
+
+def _resolve_cli_principal(as_user: str | None, settings: Settings) -> VerifiedPrincipal:
+    token = os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
+    if token:
+        verifier = OIDCVerifier(settings)
+        header = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        return verifier.verify_bearer_header(header)
+    if as_user:
+        return _principal_from_as(as_user)
+    return _principal_from_as("operator@local")
 
 
 @db_app.command("migrate")
@@ -127,6 +145,33 @@ def entity_type_list(
     _emit(store.list_entity_types(status=status), as_json)
 
 
+@entity_type_app.command("activate")
+def entity_type_activate(
+    name: str = typer.Argument(...),
+    version: int = typer.Option(..., "--version"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    store = RegistryStore(_DEFAULT_STORE)
+    try:
+        _emit(store.activate_entity_type(name, version), as_json)
+    except SchemaValidationError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+@entity_type_app.command("deprecate")
+def entity_type_deprecate(
+    name: str = typer.Argument(...),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    store = RegistryStore(_DEFAULT_STORE)
+    try:
+        _emit(store.deprecate_entity_type(name), as_json)
+    except SchemaValidationError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
 @rel_type_app.command("create")
 def rel_type_create(
     file: Path = typer.Option(..., "--file", exists=True),
@@ -156,7 +201,9 @@ def source_add(
     try:
         cfg = RegistryStore.load_yaml_or_json(config)
         rec = store.register_source(SourceSpec(name=name, source_type=source_type, config=cfg))  # type: ignore[arg-type]
-        _emit(rec.model_dump(), as_json)
+        out = rec.model_dump()
+        out["config"] = redact_source_config(out["config"])
+        _emit(out, as_json)
     except Exception as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -165,7 +212,12 @@ def source_add(
 @source_app.command("list")
 def source_list(as_json: bool = typer.Option(False, "--json")) -> None:
     store = RegistryStore(_DEFAULT_STORE)
-    _emit([s.model_dump() for s in store.list_sources()], as_json)
+    items = []
+    for s in store.list_sources():
+        d = s.model_dump()
+        d["config"] = redact_source_config(d["config"])
+        items.append(d)
+    _emit(items, as_json)
 
 
 @mapping_app.command("validate")
@@ -224,6 +276,58 @@ def linkage_review_list(
     _emit(ledger.list_review_queue(kind=kind, status=status), as_json)
 
 
+@linkage_review_app.command("list")
+def linkage_review_sub_list(
+    kind: str | None = typer.Option(None, "--kind"),
+    status: str = typer.Option("pending", "--status"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    ledger = LinkageLedger(_DEFAULT_STORE)
+    _emit(ledger.list_review_queue(kind=kind, status=status), as_json)
+
+
+@linkage_review_app.command("accept")
+def linkage_review_accept(
+    review_id: str = typer.Argument(...),
+    by: str = typer.Option("operator", "--by"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    ledger = LinkageLedger(_DEFAULT_STORE)
+    try:
+        _emit(ledger.accept_review(review_id, decided_by=by), as_json)
+    except (KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+@linkage_review_app.command("reject")
+def linkage_review_reject(
+    review_id: str = typer.Argument(...),
+    by: str = typer.Option("operator", "--by"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    ledger = LinkageLedger(_DEFAULT_STORE)
+    try:
+        _emit(ledger.reject_review(review_id, decided_by=by), as_json)
+    except (KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+@linkage_review_app.command("undo")
+def linkage_review_undo(
+    decision_id: str = typer.Argument(...),
+    by: str = typer.Option("operator", "--by"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    ledger = LinkageLedger(_DEFAULT_STORE)
+    try:
+        _emit(ledger.undo_decision(decision_id, decided_by=by), as_json)
+    except (KeyError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
 @linkage_app.command("clusters")
 def linkage_clusters(
     entity_type: str | None = typer.Option(None, "--entity-type"),
@@ -232,6 +336,31 @@ def linkage_clusters(
 ) -> None:
     clusters = ClusterManager(_DEFAULT_STORE)
     _emit(clusters.list_clusters(entity_type=entity_type, min_size=min_size), as_json)
+
+
+@linkage_cluster_app.command("explain")
+def linkage_cluster_explain(
+    cluster_id: str = typer.Argument(...),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    clusters = ClusterManager(_DEFAULT_STORE)
+    _emit(clusters.explain_cluster(cluster_id), as_json)
+
+
+@sync_app.command("status")
+def sync_status(as_json: bool = typer.Option(False, "--json")) -> None:
+    store = RegistryStore(_DEFAULT_STORE)
+    status = [
+        {
+            "name": s.name,
+            "source_type": s.source_type,
+            "enabled": s.enabled,
+            "last_sync_at": s.last_sync_at,
+            "last_sync_status": s.last_sync_status,
+        }
+        for s in store.list_sources()
+    ]
+    _emit(status, as_json)
 
 
 @app.command("serve")
@@ -243,17 +372,39 @@ def serve(
 ) -> None:
     """Start the read-only MCP and/or FastAPI agent query service."""
     settings = Settings()
-    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB, settings=settings)
+    store = create_store(settings, readonly=True)
+    lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+    gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
+    verifier = OIDCVerifier(settings)
+    service = QueryService(store, lancedb, settings=settings, gateway=gateway)
+
     if mcp == "stdio":
-        server = ContextEngineMCPServer(service).build_fastmcp()
-        server.run()
+        try:
+            server = ContextEngineMCPServer(service, verifier=verifier).build_fastmcp()
+            server.run()
+        finally:
+            if gateway is not None:
+                gateway.close()
+            lancedb.close()
+            store.close()
         return
+
     if api or mcp == "http":
         import uvicorn
 
-        http_app = create_http_app(service, OIDCVerifier(settings))
+        http_app = create_http_app(service, verifier, closeables=[store])
+        if mcp == "http":
+            mcp_server = ContextEngineMCPServer(service, verifier=verifier).build_fastmcp()
+            streamable_app = getattr(mcp_server, "streamable_http_app", None)
+            if callable(streamable_app):
+                http_app.mount("/mcp", streamable_app())
         uvicorn.run(http_app, host=host, port=port)
         return
+
+    store.close()
+    lancedb.close()
+    if gateway is not None:
+        gateway.close()
     typer.echo("Specify --mcp stdio|http and/or --api", err=True)
     raise typer.Exit(code=2)
 
@@ -263,8 +414,9 @@ def query_ontology(
     as_user: str = typer.Option("operator@local", "--as"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB)
-    _emit(service.describe_ontology(principal=_principal_from_as(as_user)).to_dict(), as_json)
+    settings = Settings()
+    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB, settings=settings)
+    _emit(service.describe_ontology(principal=_resolve_cli_principal(as_user, settings)).to_dict(), as_json)
 
 
 @query_app.command("context")
@@ -275,10 +427,11 @@ def query_context(
     as_user: str = typer.Option("operator@local", "--as"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB)
+    settings = Settings()
+    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB, settings=settings)
     try:
         res = service.get_context(
-            principal=_principal_from_as(as_user),
+            principal=_resolve_cli_principal(as_user, settings),
             question=question,
             view=view,
             token_budget=token_budget,
@@ -295,10 +448,11 @@ def eval_run(
     as_user: str = typer.Option("operator@local", "--as"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB)
+    settings = Settings()
+    service = QueryService(_DEFAULT_STORE, _DEFAULT_LANCEDB, settings=settings)
     harness = EvalHarness(_DEFAULT_STORE, service)
     qset = RegistryStore.load_yaml_or_json(questions_file)
-    res = harness.run(qset, principal=_principal_from_as(as_user))
+    res = harness.run(qset, principal=_resolve_cli_principal(as_user, settings))
     _emit(
         {"run_id": res.run_id, "metrics": res.metrics, "per_question": res.per_question},
         as_json,

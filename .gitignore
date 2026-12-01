@@ -226,3 +226,6 @@ __marimo__/
 .agents
 .agent
 .review-reports/
+
+.env.*
+!.env.example

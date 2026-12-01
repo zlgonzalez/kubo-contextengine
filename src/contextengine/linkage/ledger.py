@@ -148,6 +148,8 @@ class LinkageLedger:
         item = self.store.review_queue.get(review_id)
         if item is None:
             raise KeyError(f"Review item {review_id} not found")
+        if item["status"] != "pending":
+            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
         now = datetime.now(UTC).isoformat()
         item["status"] = "accepted"
         item["resolved_by"] = decided_by
@@ -193,13 +195,29 @@ class LinkageLedger:
                 target_v = self.store.vertices.get(node_b)
                 if target_v is not None:
                     norm = mention["surface_text"].strip().lower()
+                    chunk_v = self.store.vertices.get(mention["chunk_id"], {})
                     self.store.aliases[(node_b, norm)] = {
                         "node_id": node_b,
                         "entity_type": target_v["entity_type"],
                         "alias": mention["surface_text"].strip(),
                         "normalized_alias": norm,
                         "source": "confirmed_mention",
+                        "source_item_id": mention.get("source_item_id", ""),
+                        "allowed_principals": list(chunk_v.get("allowed_principals", [])),
                     }
+        elif item["kind"] == "pair" and node_b:
+            from contextengine.linkage.clusters import ClusterManager
+
+            ClusterManager(self.store).upsert_same_as_edge(
+                node_a,
+                node_b,
+                decision_id=new_id,
+                score=1.0,
+                outcome="human_match",
+                ruleset_id=dec["ruleset_id"],
+                ruleset_version=dec["ruleset_version"],
+                decided_at=now,
+            )
         return dec
 
     def reject_review(
@@ -214,6 +232,10 @@ class LinkageLedger:
         item = self.store.review_queue.get(review_id)
         if item is None:
             raise KeyError(f"Review item {review_id} not found")
+        if item["status"] != "pending":
+            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
+        if item["status"] != "pending":
+            raise ValueError(f"Review item {review_id} is already {item['status']!r}")
         now = datetime.now(UTC).isoformat()
         item["status"] = "rejected"
         item["resolved_by"] = decided_by

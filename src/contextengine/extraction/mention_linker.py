@@ -279,12 +279,15 @@ class MentionLinker:
                     extraction_version=extraction_version,
                 )
                 # Merge extracted attributes onto target vertex with chunk-scoped ACL provenance (FR-046)
-                target_v = self.store.vertices[target_id]
+                target_v = self.store.vertices.get(target_id)
+                if target_v is None:
+                    continue
                 for attr_k, attr_v in mention.attributes.items():
                     if attr_k not in target_v["properties"]:
                         target_v["properties"][attr_k] = attr_v
                     target_v.setdefault("property_provenance", {}).setdefault(attr_k, []).append(
                         {
+                            "value": attr_v,
                             "source_item_id": chunk.source_item_id,
                             "origin": "extracted",
                             "updated_at": now,
@@ -336,6 +339,8 @@ class MentionLinker:
                         "alias": mention.surface_text.strip(),
                         "normalized_alias": mention.surface_text.strip().lower(),
                         "source": "confirmed_mention",
+                        "source_item_id": chunk.source_item_id,
+                        "allowed_principals": list(chunk.allowed_principals),
                     }
                     outcome.entities_created += 1
                 self.store.mentions[mention_id] = {
@@ -410,28 +415,60 @@ class MentionLinker:
         return outcome
 
     def cleanup_source_item(self, source_item_id: str) -> None:
-        """Remove Chunk vertices, MENTIONS edges, extracted edges, and unstructured-only vertices for a deleted item."""
-        chunk_ids = [
-            nid
-            for nid, v in self.store.vertices.items()
-            if v["entity_type"] == "Chunk" and v.get("source_item_id") == source_item_id
-        ]
-        for cid in chunk_ids:
-            self.store.vertices.pop(cid, None)
-        for eid in [
-            eid
-            for eid, e in self.store.edges.items()
-            if e.get("source_item_id") == source_item_id and e.get("origin") == "extracted"
-        ]:
-            self.store.edges.pop(eid, None)
-        for mid in [
-            mid for mid, m in self.store.mentions.items() if m.get("source_item_id") == source_item_id
-        ]:
-            self.store.mentions.pop(mid, None)
-        for nid in [
-            nid
-            for nid, v in self.store.vertices.items()
-            if v.get("origin") == "extracted" and v.get("source_item_id") == source_item_id
-        ]:
-            self.store.vertices.pop(nid, None)
-            self.store.identity_clusters.pop(nid, None)
+        """Remove Chunk vertices, MENTIONS, extracted edges, orphan aliases, and unstructured-only vertices."""
+        from contextengine.linkage.clusters import ClusterManager
+
+        with self.store.lock:
+            chunk_ids = [
+                nid
+                for nid, v in self.store.vertices.items()
+                if v["entity_type"] == "Chunk" and v.get("source_item_id") == source_item_id
+            ]
+            for cid in chunk_ids:
+                self.store.vertices.pop(cid, None)
+            for eid in [
+                eid
+                for eid, e in self.store.edges.items()
+                if e.get("source_item_id") == source_item_id and e.get("origin") == "extracted"
+            ]:
+                self.store.edges.pop(eid, None)
+            deleted_mention_ids = [
+                mid for mid, m in self.store.mentions.items() if m.get("source_item_id") == source_item_id
+            ]
+            for mid in deleted_mention_ids:
+                self.store.mentions.pop(mid, None)
+            for r in self.store.review_queue.values():
+                if r.get("mention_id") in deleted_mention_ids and r["status"] == "pending":
+                    r["status"] = "invalidated"
+
+            deleted_nodes = [
+                nid
+                for nid, v in self.store.vertices.items()
+                if v.get("origin") == "extracted" and v.get("source_item_id") == source_item_id
+            ]
+            cm = ClusterManager(self.store)
+            for nid in deleted_nodes:
+                neighbors = [
+                    e["to_node_id"] if e["from_node_id"] == nid else e["from_node_id"]
+                    for e in self.store.edges.values()
+                    if e["edge_type"] == "SAME_AS" and (e["from_node_id"] == nid or e["to_node_id"] == nid)
+                ]
+                self.store.vertices.pop(nid, None)
+                self.store.identity_clusters.pop(nid, None)
+                for eid in [
+                    eid
+                    for eid, e in self.store.edges.items()
+                    if e["from_node_id"] == nid or e["to_node_id"] == nid
+                ]:
+                    self.store.edges.pop(eid, None)
+                for nb in neighbors:
+                    if nb in self.store.vertices:
+                        cm.recompute_after_edge_removal(nb, nb)
+
+            deleted_node_set = set(deleted_nodes)
+            for key in [
+                k
+                for k, a in self.store.aliases.items()
+                if k[0] in deleted_node_set or a.get("source_item_id") == source_item_id
+            ]:
+                self.store.aliases.pop(key, None)

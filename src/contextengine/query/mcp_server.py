@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
-from contextengine.acl.auth import VerifiedPrincipal
+from contextengine.acl.auth import AuthError, OIDCVerifier, VerifiedPrincipal
 from contextengine.query.service import QueryError, QueryService
 
 
 class ContextEngineMCPServer:
     """Wraps QueryService as an MCP tool server (FastMCP-compatible + in-process test callable)."""
 
-    def __init__(self, service: QueryService, default_principal: VerifiedPrincipal | None = None) -> None:
+    def __init__(
+        self,
+        service: QueryService,
+        default_principal: VerifiedPrincipal | None = None,
+        verifier: OIDCVerifier | None = None,
+    ) -> None:
         self.service = service
         self.default_principal = default_principal
+        self.verifier = verifier
+
+    def _resolve_principal(
+        self,
+        principal: VerifiedPrincipal | None = None,
+        bearer_token: str | None = None,
+    ) -> VerifiedPrincipal | None:
+        if principal is not None:
+            return principal
+        token = bearer_token or os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
+        if token and self.verifier is not None:
+            header = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            return self.verifier.verify_bearer_header(header)
+        return self.default_principal
 
     def call_tool(
         self,
@@ -21,10 +41,19 @@ class ContextEngineMCPServer:
         arguments: dict[str, Any],
         *,
         principal: VerifiedPrincipal | None = None,
+        bearer_token: str | None = None,
     ) -> dict[str, Any]:
-        p = principal or self.default_principal
+        try:
+            p = self._resolve_principal(principal=principal, bearer_token=bearer_token)
+        except AuthError as exc:
+            return QueryError("FORBIDDEN", str(exc)).to_dict()
+
         if p is None:
-            return QueryError("FORBIDDEN", "Verified end-user principal is required").to_dict()
+            return QueryError(
+                "FORBIDDEN",
+                "Verified end-user principal is required",
+                hint="Provide a verified OIDC Bearer JWT (or CONTEXTENGINE_AUTH_TOKEN for stdio).",
+            ).to_dict()
 
         try:
             if tool_name == "describe_ontology":
@@ -50,7 +79,7 @@ class ContextEngineMCPServer:
             return exc.to_dict()
 
     def build_fastmcp(self) -> Any:
-        """Build a live FastMCP server instance with all 9 tools registered."""
+        """Build a live FastMCP server instance with all 9 contracted tools registered."""
         from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
 
         mcp = FastMCP("kubo-contextengine")
@@ -63,39 +92,74 @@ class ContextEngineMCPServer:
         @mcp.tool()
         def search_context(
             query: str,
+            source_types: list[str] | None = None,
+            entity_ids: list[str] | None = None,
+            entity_type: str | None = None,
+            owner: str | None = None,
+            time_from: str | None = None,
+            time_to: str | None = None,
             view: str = "resolved",
             limit: int = 10,
-            entity_type: str | None = None,
+            cursor: str | None = None,
         ) -> dict[str, Any]:
             """Hybrid semantic + keyword search over unstructured passages with citations."""
             return self.call_tool(
-                "search_context", {"query": query, "view": view, "limit": limit, "entity_type": entity_type}
+                "search_context",
+                {
+                    "query": query,
+                    "source_types": source_types,
+                    "entity_ids": entity_ids,
+                    "entity_type": entity_type,
+                    "owner": owner,
+                    "time_from": time_from,
+                    "time_to": time_to,
+                    "view": view,
+                    "limit": limit,
+                    "cursor": cursor,
+                },
             )
 
         @mcp.tool()
         def find_entities(
             query: str | None = None,
             entity_type: str | None = None,
+            key: str | None = None,
+            filters: dict[str, Any] | None = None,
             view: str = "resolved",
             limit: int = 10,
         ) -> dict[str, Any]:
-            """Lookup and fuzzy-search entities by type, name, or alias. Returns candidates on ambiguity."""
+            """Lookup and fuzzy-search entities by type, name, key, filters, or alias."""
             return self.call_tool(
-                "find_entities", {"query": query, "entity_type": entity_type, "view": view, "limit": limit}
+                "find_entities",
+                {
+                    "query": query,
+                    "entity_type": entity_type,
+                    "key": key,
+                    "filters": filters,
+                    "view": view,
+                    "limit": limit,
+                },
             )
 
         @mcp.tool()
-        def get_entity(entity_id: str, view: str = "resolved", mentions_limit: int = 10) -> dict[str, Any]:
+        def get_entity(
+            entity_id: str,
+            view: str = "resolved",
+            mentions_limit: int = 10,
+        ) -> dict[str, Any]:
             """Retrieve entity attributes (mapped vs extracted), cluster members, relationship counts, and MENTIONS."""
             return self.call_tool(
-                "get_entity", {"entity_id": entity_id, "view": view, "mentions_limit": mentions_limit}
+                "get_entity",
+                {"entity_id": entity_id, "view": view, "mentions_limit": mentions_limit},
             )
 
         @mcp.tool()
         def neighbors(
             entity_id: str,
-            max_hops: int = 1,
+            relationship_types: list[str] | None = None,
+            direction: str = "both",
             include_mentions: bool = False,
+            max_hops: int = 1,
             view: str = "resolved",
             limit: int = 25,
         ) -> dict[str, Any]:
@@ -104,8 +168,10 @@ class ContextEngineMCPServer:
                 "neighbors",
                 {
                     "entity_id": entity_id,
-                    "max_hops": max_hops,
+                    "relationship_types": relationship_types,
+                    "direction": direction,
                     "include_mentions": include_mentions,
+                    "max_hops": max_hops,
                     "view": view,
                     "limit": limit,
                 },
@@ -115,9 +181,11 @@ class ContextEngineMCPServer:
         def find_paths(
             from_entity_id: str,
             to_entity_id: str,
-            max_hops: int = 3,
+            relationship_types: list[str] | None = None,
             include_mentions: bool = False,
+            max_hops: int = 3,
             view: str = "resolved",
+            limit: int = 5,
         ) -> dict[str, Any]:
             """Find shortest path(s) between two entities."""
             return self.call_tool(
@@ -125,15 +193,18 @@ class ContextEngineMCPServer:
                 {
                     "from_entity_id": from_entity_id,
                     "to_entity_id": to_entity_id,
-                    "max_hops": max_hops,
+                    "relationship_types": relationship_types,
                     "include_mentions": include_mentions,
+                    "max_hops": max_hops,
                     "view": view,
+                    "limit": limit,
                 },
             )
 
         @mcp.tool()
         def get_context(
             question: str,
+            seed_entity_ids: list[str] | None = None,
             view: str = "resolved",
             max_hops: int = 2,
             token_budget: int = 4000,
@@ -141,25 +212,41 @@ class ContextEngineMCPServer:
             """Assemble a ranked, deduplicated GraphRAG context bundle with citations within token_budget."""
             return self.call_tool(
                 "get_context",
-                {"question": question, "view": view, "max_hops": max_hops, "token_budget": token_budget},
+                {
+                    "question": question,
+                    "seed_entity_ids": seed_entity_ids,
+                    "view": view,
+                    "max_hops": max_hops,
+                    "token_budget": token_budget,
+                },
             )
 
         @mcp.tool()
         def run_graph_query(
-            template: str,
+            template: str | None = None,
             params: dict[str, Any] | None = None,
             view: str = "resolved",
             limit: int = 50,
+            raw_query: str | None = None,
         ) -> dict[str, Any]:
             """Execute a bounded parameterized graph query template (count_by, filter_entities, top_connected, relationship_breakdown)."""
             return self.call_tool(
                 "run_graph_query",
-                {"template": template, "params": params or {}, "view": view, "limit": limit},
+                {
+                    "template": template,
+                    "params": params or {},
+                    "view": view,
+                    "limit": limit,
+                    "raw_query": raw_query,
+                },
             )
 
         @mcp.tool()
         def explain_provenance(target_id: str, target_kind: str) -> dict[str, Any]:
-            """Explain source item, rule/decision, and confidence provenance for any entity, edge, or chunk ID."""
-            return self.call_tool("explain_provenance", {"target_id": target_id, "target_kind": target_kind})
+            """Explain source item, rule/decision, and confidence provenance for any entity, edge, mention, or chunk ID."""
+            return self.call_tool(
+                "explain_provenance",
+                {"target_id": target_id, "target_kind": target_kind},
+            )
 
         return mcp

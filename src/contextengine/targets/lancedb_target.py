@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -41,21 +42,18 @@ class ChunkRecord:
     linked_entity_ids: list[str] = field(default_factory=list)
     linked_cluster_ids: list[str] = field(default_factory=list)
     linked_entity_types: list[str] = field(default_factory=list)
-    allowed_principals: list[str] = field(default_factory=lambda: ["public"])
+    allowed_principals: list[str] = field(default_factory=list)
     source_modified_at: str = ""
     ingested_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class LanceDBTarget:
-    """Manages context_chunks upsert/delete and hybrid RRF search with ACL pushdown.
-
-    Supports both an in-memory index (for fast deterministic tests) and a live
-    LanceDB connection (`lancedb.connect(uri)`) when `uri` is provided.
-    """
+    """Thread-safe manager for context_chunks upsert/delete and hybrid RRF search with ACL pushdown."""
 
     def __init__(self, uri: str | None = None, table_name: str = "context_chunks") -> None:
         self.uri = uri
         self.table_name = table_name
+        self._lock = threading.RLock()
         self._chunks: dict[str, ChunkRecord] = {}
         self._db: Any = None
         if uri is not None:
@@ -63,34 +61,54 @@ class LanceDBTarget:
 
             self._db = lancedb.connect(uri)
 
+    def close(self) -> None:
+        with self._lock:
+            self._db = None
+
+    def __enter__(self) -> LanceDBTarget:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def upsert_chunks(self, chunks: list[ChunkRecord]) -> int:
         written = 0
-        for chunk in chunks:
-            existing = self._chunks.get(chunk.chunk_id)
-            if existing is None or existing.text != chunk.text or existing.allowed_principals != chunk.allowed_principals or existing.linked_entity_ids != chunk.linked_entity_ids:
-                self._chunks[chunk.chunk_id] = chunk
-                written += 1
+        with self._lock:
+            for chunk in chunks:
+                existing = self._chunks.get(chunk.chunk_id)
+                if (
+                    existing is None
+                    or existing.text != chunk.text
+                    or existing.allowed_principals != chunk.allowed_principals
+                    or existing.linked_entity_ids != chunk.linked_entity_ids
+                ):
+                    self._chunks[chunk.chunk_id] = chunk
+                    written += 1
         return written
 
     def delete_by_source_item(self, source_item_id: str) -> int:
-        to_delete = [cid for cid, c in self._chunks.items() if c.source_item_id == source_item_id]
-        for cid in to_delete:
-            self._chunks.pop(cid, None)
-        return len(to_delete)
+        with self._lock:
+            to_delete = [cid for cid, c in self._chunks.items() if c.source_item_id == source_item_id]
+            for cid in to_delete:
+                self._chunks.pop(cid, None)
+            return len(to_delete)
 
     def find_by_source_item(self, source_item_id: str) -> list[ChunkRecord]:
-        return [c for c in self._chunks.values() if c.source_item_id == source_item_id]
+        with self._lock:
+            return [c for c in self._chunks.values() if c.source_item_id == source_item_id]
 
     def get_chunk(self, chunk_id: str) -> ChunkRecord | None:
-        return self._chunks.get(chunk_id)
+        with self._lock:
+            return self._chunks.get(chunk_id)
 
     def update_item_acl(self, source_item_id: str, allowed_principals: list[str]) -> int:
         norm = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         updated = 0
-        for c in self._chunks.values():
-            if c.source_item_id == source_item_id:
-                c.allowed_principals = list(norm)
-                updated += 1
+        with self._lock:
+            for c in self._chunks.values():
+                if c.source_item_id == source_item_id:
+                    c.allowed_principals = list(norm)
+                    updated += 1
         return updated
 
     def hybrid_search(
@@ -109,8 +127,10 @@ class LanceDBTarget:
         limit: int = 10,
     ) -> list[tuple[ChunkRecord, float]]:
         """Hybrid vector + full-text Reciprocal Rank Fusion search with mandatory ACL pushdown."""
+        with self._lock:
+            snapshot = list(self._chunks.values())
         eligible: list[ChunkRecord] = []
-        for chunk in self._chunks.values():
+        for chunk in snapshot:
             if not (set(chunk.allowed_principals) & principals):
                 continue
             if source_types and chunk.source_type not in source_types:

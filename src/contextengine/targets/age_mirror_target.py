@@ -44,13 +44,14 @@ class AgeMirrorTarget:
         for node in nodes:
             existing = self.store.vertices.get(node.node_id)
             prov = dict(existing.get("property_provenance", {})) if existing else {}
-            for k in node.properties:
+            for k, val in node.properties.items():
                 prov[k] = [
                     {
+                        "value": val,
                         "source_item_id": node.source_item_id,
                         "origin": node.origin,
                         "updated_at": now,
-                        "allowed_principals": list(node.allowed_principals),
+                        "allowed_principals": sorted(set(node.allowed_principals)),
                     }
                 ]
 
@@ -89,6 +90,8 @@ class AgeMirrorTarget:
                     "alias": alias.strip(),
                     "normalized_alias": norm,
                     "source": "mapping",
+                    "source_item_id": node.source_item_id,
+                    "allowed_principals": sorted(set(node.allowed_principals)),
                 }
 
         for edge in edges:
@@ -136,20 +139,35 @@ class AgeMirrorTarget:
         return stats
 
     def delete_vertex_cascade(self, node_id: str) -> None:
-        """Delete a vertex and clean up all incident edges, aliases, mentions, and clusters."""
-        self.store.vertices.pop(node_id, None)
-        self.store.identity_clusters.pop(node_id, None)
-        for key in [k for k in self.store.aliases if k[0] == node_id]:
-            self.store.aliases.pop(key, None)
-        for eid in [
-            eid
-            for eid, e in self.store.edges.items()
-            if e["from_node_id"] == node_id or e["to_node_id"] == node_id
-        ]:
-            self.store.edges.pop(eid, None)
-        for d in self.store.decisions.values():
-            if d["node_a_id"] == node_id or d.get("node_b_id") == node_id:
-                d["status"] = "invalidated"
+        """Delete a vertex and cleanly recompute/split any affected SAME_AS clusters."""
+        from contextengine.linkage.clusters import ClusterManager
+
+        with self.store.lock:
+            same_as_neighbors = [
+                e["to_node_id"] if e["from_node_id"] == node_id else e["from_node_id"]
+                for e in self.store.edges.values()
+                if e["edge_type"] == "SAME_AS"
+                and (e["from_node_id"] == node_id or e["to_node_id"] == node_id)
+            ]
+            self.store.vertices.pop(node_id, None)
+            self.store.identity_clusters.pop(node_id, None)
+            for key in [k for k in self.store.aliases if k[0] == node_id]:
+                self.store.aliases.pop(key, None)
+            for eid in [
+                eid
+                for eid, e in self.store.edges.items()
+                if e["from_node_id"] == node_id or e["to_node_id"] == node_id
+            ]:
+                self.store.edges.pop(eid, None)
+            for d in self.store.decisions.values():
+                if d["node_a_id"] == node_id or d.get("node_b_id") == node_id:
+                    d["status"] = "invalidated"
+
+            if same_as_neighbors:
+                cm = ClusterManager(self.store)
+                for neighbor in same_as_neighbors:
+                    if neighbor in self.store.vertices:
+                        cm.recompute_after_edge_removal(neighbor, neighbor)
 
     @staticmethod
     def _vertex_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:

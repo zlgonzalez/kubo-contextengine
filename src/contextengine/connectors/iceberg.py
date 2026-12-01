@@ -13,7 +13,7 @@ class TabularBatch:
     snapshot_id: str
     rows: list[dict[str, Any]]
     deleted_keys: list[str] = field(default_factory=list)
-    allowed_principals: list[str] = field(default_factory=lambda: ["public"])
+    allowed_principals: list[str] = field(default_factory=list)
 
 
 class IcebergSourceConnector:
@@ -30,6 +30,7 @@ class IcebergSourceConnector:
         s3_region: str = "us-east-1",
         aws_access_key_id: str | None = None,
         aws_secret_access_key: str | None = None,
+        aws_session_token: str | None = None,
         allowed_principals: list[str] | None = None,
     ) -> None:
         self.source_name = source_name
@@ -40,9 +41,13 @@ class IcebergSourceConnector:
         self.s3_region = s3_region
         self.aws_access_key_id = aws_access_key_id
         self.aws_secret_access_key = aws_secret_access_key
-        self.allowed_principals = list(allowed_principals or ["public"])
+        self.aws_session_token = aws_session_token
+        self.allowed_principals = list(allowed_principals) if allowed_principals is not None else []
+        self._catalog: Any = None
 
     def _load_catalog(self) -> Any:
+        if self._catalog is not None:
+            return self._catalog
         from pyiceberg.catalog import load_catalog
 
         props: dict[str, Any] = {
@@ -59,7 +64,10 @@ class IcebergSourceConnector:
             props["s3.access-key-id"] = self.aws_access_key_id
         if self.aws_secret_access_key:
             props["s3.secret-access-key"] = self.aws_secret_access_key
-        return load_catalog(self.source_name, **props)
+        if self.aws_session_token:
+            props["s3.session-token"] = self.aws_session_token
+        self._catalog = load_catalog(self.source_name, **props)
+        return self._catalog
 
     def test_connection(self) -> bool:
         catalog = self._load_catalog()
@@ -67,15 +75,17 @@ class IcebergSourceConnector:
         return tbl is not None
 
     def read_incremental(self, last_snapshot_id: str | None = None) -> TabularBatch | None:
-        """Read rows if the Iceberg snapshot_id has advanced since last_snapshot_id."""
+        """Stream rows via Arrow batch reader if the Iceberg snapshot_id has advanced."""
         catalog = self._load_catalog()
         tbl = catalog.load_table(self.table)
         current_snap = tbl.current_snapshot()
         snap_id = str(current_snap.snapshot_id) if current_snap is not None else "empty"
         if last_snapshot_id is not None and snap_id == last_snapshot_id:
             return None
-        arrow_tbl = tbl.scan().to_arrow()
-        rows = arrow_tbl.to_pylist()
+        rows: list[dict[str, Any]] = []
+        reader = tbl.scan().to_arrow_batch_reader()
+        for batch in reader:
+            rows.extend(batch.to_pylist())
         return TabularBatch(
             source_name=self.source_name,
             table=self.table,

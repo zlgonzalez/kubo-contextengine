@@ -37,7 +37,7 @@ class ClusterManager:
         va = self.store.vertices.get(a)
         vb = self.store.vertices.get(b)
         principals = sorted(
-            set((va or {}).get("allowed_principals", [])) | set((vb or {}).get("allowed_principals", []))
+            set((va or {}).get("allowed_principals", [])) & set((vb or {}).get("allowed_principals", []))
         )
 
         edge = {
@@ -149,6 +149,25 @@ class ClusterManager:
             for cid, m in sorted(grouped.items())
             if len(m) >= min_size
         ]
+
+    def explain_cluster(self, cluster_id: str) -> dict[str, Any]:
+        """Return members and internal SAME_AS edges/decisions explaining why a cluster formed."""
+        members = self.get_cluster_members(cluster_id)
+        member_set = set(members)
+        same_as_edges = [
+            {
+                "edge_id": e["edge_id"],
+                "from": e["from_node_id"],
+                "to": e["to_node_id"],
+                "decision_id": e.get("decision_id"),
+                "confidence": e.get("confidence"),
+            }
+            for e in self.store.edges.values()
+            if e["edge_type"] == "SAME_AS"
+            and e["from_node_id"] in member_set
+            and e["to_node_id"] in member_set
+        ]
+        return {"cluster_id": cluster_id, "members": members, "same_as_edges": same_as_edges}
 
     def explain_connection(self, node_a_id: str, node_b_id: str) -> dict[str, Any]:
         """Return shortest SAME_AS edge path and decision score breakdowns between two nodes."""

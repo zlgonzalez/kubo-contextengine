@@ -53,7 +53,12 @@ class SyncRunner:
         self.age_target = AgeMirrorTarget(db_pool)
         self.extractor = EntityExtractor(db_pool, self.registry, gateway)
         self.mention_linker = MentionLinker(db_pool)
-        self.acl_sync = AclSyncManager(db_pool)
+        self.acl_sync = AclSyncManager(
+            db_pool,
+            on_acl_change=lambda _sid, item_id, principals: self.lancedb.update_item_acl(
+                item_id, principals
+            ),
+        )
 
     def _sync_tabular_batch(self, source_rec: dict[str, Any], batch: TabularBatch, stats: SyncStats) -> None:
         active_mappings = [
@@ -108,9 +113,12 @@ class SyncRunner:
             )
             self._sync_tabular_batch(source_rec, batch, stats)
 
-        chunks_to_upsert: list[ChunkRecord] = []
+        # Stage all embeddings & extractions BEFORE mutating graph or LanceDB (FR-057 atomicity)
+        staged: list[tuple[ChunkRecord, Any, str]] = []
+        active_chunk_ids: set[str] = set()
         for idx, (structure_path, text) in enumerate(item.sections):
             chunk_id = f"{source_rec['id']}:{item.source_item_id}:{idx}"
+            active_chunk_ids.add(chunk_id)
             existing_chunk = self.lancedb.get_chunk(chunk_id)
             if existing_chunk is not None and existing_chunk.text == text:
                 if existing_chunk.allowed_principals != sorted(set(item.allowed_principals)):
@@ -144,16 +152,30 @@ class SyncRunner:
             )
 
             payload, ext_ver = self.extractor.extract_chunk(text)
-            link_out = self.mention_linker.link_chunk_extraction(chunk, payload, ext_ver)
-            chunk.linked_entity_ids = link_out.linked_entity_ids
-            chunk.linked_cluster_ids = link_out.linked_cluster_ids
-            chunk.linked_entity_types = link_out.linked_entity_types
-            stats.mentions_linked += link_out.mentions_linked
-            stats.mentions_queued += link_out.mentions_queued
-            chunks_to_upsert.append(chunk)
+            staged.append((chunk, payload, ext_ver))
+
+        # Commit graph + LanceDB together once all gateway calls succeeded
+        chunks_to_upsert: list[ChunkRecord] = []
+        with self.store.lock:
+            for chunk, payload, ext_ver in staged:
+                link_out = self.mention_linker.link_chunk_extraction(chunk, payload, ext_ver)
+                chunk.linked_entity_ids = link_out.linked_entity_ids
+                chunk.linked_cluster_ids = link_out.linked_cluster_ids
+                chunk.linked_entity_types = link_out.linked_entity_types
+                stats.mentions_linked += link_out.mentions_linked
+                stats.mentions_queued += link_out.mentions_queued
+                chunks_to_upsert.append(chunk)
 
         if chunks_to_upsert:
             stats.chunks_written += self.lancedb.upsert_chunks(chunks_to_upsert)
+
+        # Prune trailing chunks if document shrank
+        for old_chunk in self.lancedb.find_by_source_item(item.source_item_id):
+            if old_chunk.chunk_id not in active_chunk_ids:
+                self.lancedb.delete_by_source_item(item.source_item_id)
+                if chunks_to_upsert:
+                    self.lancedb.upsert_chunks(chunks_to_upsert)
+                break
 
     def run(self, source_name: str | None = None) -> SyncStats:
         stats = SyncStats()
@@ -167,21 +189,25 @@ class SyncRunner:
                 continue
 
             watermark = source_rec.get("watermark", {})
-            if hasattr(connector, "read_incremental"):
-                batch = connector.read_incremental(watermark.get("snapshot_id"))
-                if batch is not None:
-                    self._sync_tabular_batch(source_rec, batch, stats)
-                    watermark["snapshot_id"] = batch.snapshot_id
-            elif hasattr(connector, "fetch_items"):
-                items, next_token = connector.fetch_items(watermark.get("page_token"))
-                for item in items:
-                    self._sync_unstructured_item(source_rec, item, stats)
-                if next_token is not None:
-                    watermark["page_token"] = next_token
+            try:
+                if hasattr(connector, "read_incremental"):
+                    batch = connector.read_incremental(watermark.get("snapshot_id"))
+                    if batch is not None:
+                        self._sync_tabular_batch(source_rec, batch, stats)
+                        watermark["snapshot_id"] = batch.snapshot_id
+                elif hasattr(connector, "fetch_items"):
+                    items, next_token = connector.fetch_items(watermark.get("page_token"))
+                    for item in items:
+                        self._sync_unstructured_item(source_rec, item, stats)
+                    if next_token is not None:
+                        watermark["page_token"] = next_token
 
-            source_rec["watermark"] = watermark
-            source_rec["last_sync_at"] = now
-            source_rec["last_sync_status"] = "ok"
+                source_rec["watermark"] = watermark
+                source_rec["last_sync_at"] = now
+                source_rec["last_sync_status"] = "ok"
+            except Exception:
+                source_rec["last_sync_status"] = "error"
+                raise
 
         return stats
 

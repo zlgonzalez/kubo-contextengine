@@ -19,6 +19,42 @@ from contextengine.registry.models import (
     SourceSpec,
 )
 
+_SENSITIVE_KEY_TOKENS = ("password", "secret", "token", "api_key", "apikey", "private_key", "credential")
+_ALLOWED_SECRET_REF_PREFIXES = ("env://", "vault://", "secret://")
+
+
+def validate_no_raw_secrets(config: dict[str, Any], path: str = "") -> None:
+    """Reject literal secret values in source config; require env:// or vault:// references."""
+    for key, val in config.items():
+        full_key = f"{path}.{key}" if path else str(key)
+        key_lower = str(key).lower()
+        if isinstance(val, dict):
+            validate_no_raw_secrets(val, full_key)
+        elif isinstance(val, str) and any(tok in key_lower for tok in _SENSITIVE_KEY_TOKENS):
+            stripped = val.strip()
+            if stripped and not stripped.startswith(_ALLOWED_SECRET_REF_PREFIXES):
+                raise SchemaValidationError(
+                    f"Raw credential value rejected at source config key {full_key!r}; "
+                    f"use an env:// or vault:// reference instead."
+                )
+
+
+def redact_source_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of source config with sensitive keys redacted for safe display."""
+    redacted: dict[str, Any] = {}
+    for key, val in config.items():
+        key_lower = str(key).lower()
+        if isinstance(val, dict):
+            redacted[key] = redact_source_config(val)
+        elif any(tok in key_lower for tok in _SENSITIVE_KEY_TOKENS):
+            if isinstance(val, str) and val.strip().startswith(_ALLOWED_SECRET_REF_PREFIXES):
+                redacted[key] = val
+            else:
+                redacted[key] = "***REDACTED***"
+        else:
+            redacted[key] = val
+    return redacted
+
 
 class SchemaValidationError(ValueError):
     """Raised when a schema or mapping definition is malformed or introduces a breaking change."""
@@ -201,6 +237,7 @@ class RegistryStore:
 
     # --- Sources ---
     def register_source(self, spec: SourceSpec) -> SourceRecord:
+        validate_no_raw_secrets(spec.config)
         if spec.name in self.store.sources:
             existing = self.store.sources[spec.name]
             existing["config"] = dict(spec.config)

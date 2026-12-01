@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import jwt
-from jwt import PyJWKClient
+from jwt import PyJWKClient, PyJWKClientError
 
 from contextengine.config import Settings
 
@@ -41,7 +41,7 @@ class OIDCVerifier:
         self._public_key = public_key
         self._algorithms = algorithms or ["RS256", "ES256"]
         self._jwks_client = (
-            PyJWKClient(self.settings.oidc_jwks_url)
+            PyJWKClient(self.settings.oidc_jwks_url, timeout=5)
             if (public_key is None and self.settings.oidc_jwks_url)
             else None
         )
@@ -75,22 +75,37 @@ class OIDCVerifier:
             claims = jwt.decode(token, key, **decode_kwargs)
         except jwt.ExpiredSignatureError as exc:
             raise AuthError("User credential has expired") from exc
-        except jwt.InvalidTokenError as exc:
+        except (jwt.InvalidTokenError, PyJWKClientError) as exc:
             raise AuthError(f"Invalid user credential: {exc}") from exc
 
-        sub = str(claims["sub"])
-        email = claims.get("email")
+        sub = str(claims["sub"]).strip().lower()
+        raw_email = claims.get("email")
+        email_verified = claims.get("email_verified")
+        verified_email: str | None = None
+        if isinstance(raw_email, str) and raw_email.strip():
+            if not self.settings.oidc_require_email_verified or email_verified is True:
+                verified_email = raw_email.strip().lower()
+
         principals: set[str] = {"public", f"user:{sub}"}
-        if email:
-            principals.add(f"user:{email.lower()}")
-            if "@" in email:
-                principals.add(f"domain:{email.split('@', 1)[1].lower()}")
-        for group in claims.get("groups", []) or []:
-            principals.add(f"group:{group}")
+        if verified_email:
+            principals.add(f"user:{verified_email}")
+            if "@" in verified_email:
+                principals.add(f"domain:{verified_email.split('@', 1)[1]}")
+
+        raw_groups = claims.get("groups")
+        if isinstance(raw_groups, list):
+            for group in raw_groups:
+                g = str(group).strip().lower()
+                if g:
+                    principals.add(f"group:{g}")
+
         if self._principal_resolver is not None:
-            principals.update(self._principal_resolver(sub, email))
+            principals.update(
+                str(p).strip().lower() for p in self._principal_resolver(sub, verified_email) if str(p).strip()
+            )
+
         return VerifiedPrincipal(
-            user_id=email or sub,
-            email=email,
+            user_id=verified_email or sub,
+            email=verified_email,
             principals=tuple(sorted(principals)),
         )

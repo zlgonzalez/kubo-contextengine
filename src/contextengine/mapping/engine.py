@@ -52,7 +52,7 @@ class ProjectedVertex:
     normalized_key: str
     properties: dict[str, Any]
     aliases: list[str] = field(default_factory=list)
-    allowed_principals: list[str] = field(default_factory=lambda: ["public"])
+    allowed_principals: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -64,7 +64,7 @@ class ProjectedEdge:
     origin: str = "mapped"
     properties: dict[str, Any] = field(default_factory=dict)
     source_item_id: str = ""
-    allowed_principals: list[str] = field(default_factory=lambda: ["public"])
+    allowed_principals: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -87,7 +87,7 @@ class MappingEngine:
         allowed_principals: list[str] | None = None,
     ) -> ProjectionResult:
         result = ProjectionResult()
-        principals = list(allowed_principals or ["public"])
+        principals = list(allowed_principals) if allowed_principals is not None else []
         seen_nodes: dict[str, ProjectedVertex] = {}
         known_ids = set(existing_node_ids or set())
 

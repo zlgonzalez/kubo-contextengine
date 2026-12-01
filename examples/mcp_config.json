@@ -4,9 +4,12 @@
       "command": "uv",
       "args": ["run", "--directory", "/path/to/kubo-contextengine", "kubo-ctx", "serve", "--mcp", "stdio"],
       "env": {
-        "PG_RO_DSN": "postgresql://context_engine_ro:context_engine_ro@localhost:5432/context_engine",
+        "PG_RO_DSN": "<SET_VIA_ENV>",
         "LANCEDB_URI": "s3://lancedb/context_engine",
-        "S3_ENDPOINT": "http://localhost:9000"
+        "S3_ENDPOINT": "http://localhost:9000",
+        "OIDC_JWKS_URL": "<SET_VIA_ENV>",
+        "OIDC_ISSUER": "<SET_VIA_ENV>",
+        "OIDC_AUDIENCE": "<SET_VIA_ENV>"
       }
     }
   }

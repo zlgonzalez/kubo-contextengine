@@ -276,8 +276,10 @@ class PostgresSqlLinkageEngine:
                 )
                 res.matches_created += 1
             elif breakdown.outcome == "possible" and review is not None:
+                self.clusters.remove_same_as_edge(a_id, b_id)
                 res.possible_queued += 1
             else:
+                self.clusters.remove_same_as_edge(a_id, b_id)
                 res.non_matches += 1
         return res
 

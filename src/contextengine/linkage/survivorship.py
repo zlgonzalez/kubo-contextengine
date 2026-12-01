@@ -73,20 +73,24 @@ def resolve_cluster_attributes(
                 visible_entries = [
                     p
                     for p in prov_entries
-                    if set(p.get("allowed_principals", ["public"])) & principals
+                    if set(p.get("allowed_principals", [])) & principals
                 ]
                 if not visible_entries:
                     continue
                 chosen_prov = visible_entries[-1]
                 origin = chosen_prov.get("origin", member.get("origin", "mapped"))
                 updated_at = chosen_prov.get("updated_at", member.get("updated_at", ""))
+                chosen_val = chosen_prov["value"] if "value" in chosen_prov else val
             else:
+                if not (set(member.get("allowed_principals", [])) & principals):
+                    continue
                 origin = member.get("origin", "mapped")
                 updated_at = member.get("updated_at", "")
+                chosen_val = val
 
             by_attr.setdefault(attr, []).append(
                 {
-                    "value": val,
+                    "value": chosen_val,
                     "origin": origin,
                     "source_system": member.get("source_system", ""),
                     "source_item_id": member.get("source_item_id", ""),

@@ -52,9 +52,12 @@ def apply_transform(value: Any, transform: str | dict[str, Any], row: dict[str, 
     if op == "upper":
         return str(value).upper()
     if op == "regex_extract":
-        pattern = args.get("pattern", "")
+        pattern = str(args.get("pattern", ""))
+        if len(pattern) > 256:
+            raise ValueError("regex_extract pattern exceeds 256-character ReDoS safety limit")
         group = int(args.get("group", 1))
-        m = re.search(pattern, str(value))
+        text = str(value)[:4096]
+        m = re.search(pattern, text)
         return m.group(group) if m else None
     if op == "cast":
         target = args.get("to", "string")

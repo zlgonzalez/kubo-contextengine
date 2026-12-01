@@ -20,7 +20,7 @@ class UnstructuredItem:
     owner: str
     modified_at: str
     sections: list[tuple[str, str]]  # (structure_path, text)
-    allowed_principals: list[str] = field(default_factory=lambda: ["public"])
+    allowed_principals: list[str] = field(default_factory=list)
     sheet_tabs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     deleted: bool = False
 

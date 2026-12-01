@@ -1,20 +1,32 @@
-"""In-memory transactional storage backend mirroring data-model.md schemas.
+"""Storage backend mirroring data-model.md schemas with PostgreSQL 16 + Apache AGE persistence support.
 
-Used for fast deterministic unit/contract/integration/security tests and local
-dev mode, while PostgresDatabase + AgeGraphClient provide the live PostgreSQL 16 +
-Apache AGE runtime.
+`InMemoryStore` provides a thread-safe in-memory mirror for fast deterministic
+unit/contract/integration/security tests and local dev mode. `PostgresBackedStore`
+extends it with PostgreSQL persistence via `PostgresDatabase` (read-write for
+ingestion/CLI and strictly read-only `context_engine_ro` for the query service).
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import threading
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from contextengine.config import Settings
+    from contextengine.db.postgres import PostgresDatabase
+
+logger = logging.getLogger("contextengine.db.backend")
 
 
 @dataclass
 class InMemoryStore:
-    """In-memory mirror of the PostgreSQL schemas defined in data-model.md."""
+    """Thread-safe in-memory mirror of the PostgreSQL schemas defined in data-model.md."""
 
+    lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     entity_types: list[dict[str, Any]] = field(default_factory=list)
     relationship_types: list[dict[str, Any]] = field(default_factory=list)
     sources: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -35,7 +47,7 @@ class InMemoryStore:
     item_acls: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     principal_groups: dict[str, set[str]] = field(default_factory=dict)
 
-    audit_logs: list[dict[str, Any]] = field(default_factory=list)
+    audit_logs: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=10000))
     eval_question_sets: dict[str, dict[str, Any]] = field(default_factory=dict)
     eval_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -43,13 +55,197 @@ class InMemoryStore:
     age_elabels: set[str] = field(default_factory=lambda: {"MENTIONS", "SAME_AS", "POSSIBLE_SAME_AS"})
 
     def count_vertices(self, entity_type: str | None = None) -> int:
-        if entity_type is None:
-            return len(self.vertices)
-        return sum(1 for v in self.vertices.values() if v["entity_type"] == entity_type)
+        with self.lock:
+            if entity_type is None:
+                return len(self.vertices)
+            return sum(1 for v in self.vertices.values() if v["entity_type"] == entity_type)
 
     def find_vertex_by_key(self, entity_type: str, normalized_key: str) -> dict[str, Any] | None:
         key_lower = normalized_key.strip().lower()
-        for v in self.vertices.values():
-            if v["entity_type"] == entity_type and (v.get("normalized_key") or "").lower() == key_lower:
-                return v
+        with self.lock:
+            for v in self.vertices.values():
+                if v["entity_type"] == entity_type and (v.get("normalized_key") or "").lower() == key_lower:
+                    return v
         return None
+
+    def close(self) -> None:
+        """No-op close hook for interface parity with PostgresBackedStore."""
+
+
+class PostgresBackedStore(InMemoryStore):
+    """InMemoryStore hydrated from and persisted to PostgreSQL 16 + Apache AGE."""
+
+    def __init__(self, db: PostgresDatabase, *, readonly: bool = False) -> None:
+        super().__init__()
+        self.db = db
+        self.readonly = readonly
+
+    def load_from_postgres(self) -> None:
+        """Hydrate registry and graph_mirror state from PostgreSQL using the RO or RW pool."""
+        ctx = self.db.ro_connection() if self.readonly else self.db.rw_connection()
+        with self.lock, ctx as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id::text, name, version, status, attributes, key_fields, aliases, "
+                "extraction_guidance, examples, survivorship, created_at::text, created_by "
+                "FROM registry.entity_type"
+            )
+            self.entity_types = [
+                {
+                    "id": r[0],
+                    "name": r[1],
+                    "version": r[2],
+                    "status": r[3],
+                    "attributes": r[4] or [],
+                    "key_fields": r[5] or [],
+                    "aliases": r[6] or [],
+                    "extraction_guidance": r[7] or "",
+                    "examples": r[8] or [],
+                    "survivorship": r[9] or {},
+                    "created_at": r[10],
+                    "created_by": r[11],
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                "SELECT id::text, name, version, status, from_types, to_types, attributes, "
+                "extraction_guidance, created_at::text, created_by FROM registry.relationship_type"
+            )
+            self.relationship_types = [
+                {
+                    "id": r[0],
+                    "name": r[1],
+                    "version": r[2],
+                    "status": r[3],
+                    "from_types": r[4] or [],
+                    "to_types": r[5] or [],
+                    "attributes": r[6] or [],
+                    "extraction_guidance": r[7] or "",
+                    "created_at": r[8],
+                    "created_by": r[9],
+                }
+                for r in cur.fetchall()
+            ]
+
+            cur.execute(
+                "SELECT node_id, entity_type, label, normalized_key, source_system, source_item_id, "
+                "origin, mapping_id::text, extraction_version, properties, property_provenance, "
+                "allowed_principals, cluster_id, updated_at::text FROM graph_mirror.vertex"
+            )
+            self.vertices = {}
+            self.identity_clusters = {}
+            for r in cur.fetchall():
+                self.vertices[r[0]] = {
+                    "node_id": r[0],
+                    "entity_type": r[1],
+                    "label": r[2],
+                    "normalized_key": r[3],
+                    "source_system": r[4],
+                    "source_item_id": r[5],
+                    "origin": r[6],
+                    "mapping_id": r[7],
+                    "extraction_version": r[8],
+                    "properties": r[9] or {},
+                    "property_provenance": r[10] or {},
+                    "allowed_principals": list(r[11] or []),
+                    "cluster_id": r[12] or r[0],
+                    "updated_at": r[13],
+                }
+                self.identity_clusters[r[0]] = r[12] or r[0]
+
+            cur.execute(
+                "SELECT edge_id, edge_type, from_node_id, to_node_id, origin, source_item_id, "
+                "mapping_id::text, extraction_version, decision_id::text, confidence, properties, "
+                "allowed_principals, updated_at::text FROM graph_mirror.edge"
+            )
+            self.edges = {
+                r[0]: {
+                    "edge_id": r[0],
+                    "edge_type": r[1],
+                    "from_node_id": r[2],
+                    "to_node_id": r[3],
+                    "origin": r[4],
+                    "source_item_id": r[5],
+                    "mapping_id": r[6],
+                    "extraction_version": r[7],
+                    "decision_id": r[8],
+                    "confidence": r[9],
+                    "properties": r[10] or {},
+                    "allowed_principals": list(r[11] or []),
+                    "updated_at": r[12],
+                }
+                for r in cur.fetchall()
+            }
+
+            cur.execute(
+                "SELECT node_id, alias, normalized_alias, source, confidence, "
+                "COALESCE(allowed_principals, '{}'::text[]) FROM graph_mirror.alias"
+            )
+            self.aliases = {
+                (r[0], r[2]): {
+                    "node_id": r[0],
+                    "alias": r[1],
+                    "normalized_alias": r[2],
+                    "source": r[3],
+                    "confidence": r[4],
+                    "allowed_principals": list(r[5] or []),
+                }
+                for r in cur.fetchall()
+            }
+
+    def persist_vertex(self, v: dict[str, Any]) -> None:
+        if self.readonly:
+            raise RuntimeError("Cannot persist vertex on read-only PostgresBackedStore")
+        with self.db.rw_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO graph_mirror.vertex (
+                    node_id, entity_type, label, normalized_key, source_system, source_item_id,
+                    origin, mapping_id, extraction_version, properties, property_provenance,
+                    allowed_principals, cluster_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::uuid, %s, %s::jsonb, %s::jsonb, %s, %s)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    label = EXCLUDED.label,
+                    properties = EXCLUDED.properties,
+                    property_provenance = EXCLUDED.property_provenance,
+                    allowed_principals = EXCLUDED.allowed_principals,
+                    cluster_id = EXCLUDED.cluster_id,
+                    updated_at = NOW()
+                """,
+                (
+                    v["node_id"],
+                    v["entity_type"],
+                    v["label"],
+                    v.get("normalized_key"),
+                    v["source_system"],
+                    v["source_item_id"],
+                    v["origin"],
+                    v.get("mapping_id"),
+                    v.get("extraction_version"),
+                    json.dumps(v.get("properties", {})),
+                    json.dumps(v.get("property_provenance", {})),
+                    list(v.get("allowed_principals", [])),
+                    v.get("cluster_id", v["node_id"]),
+                ),
+            )
+            conn.commit()
+
+    def close(self) -> None:
+        self.db.close()
+
+
+def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore:
+    """Create a PostgreSQL-backed store when DSNs are configured, or InMemoryStore in dev/test mode."""
+    dsn = settings.pg_ro_dsn if readonly else settings.pg_rw_dsn
+    if dsn is not None and dsn.get_secret_value():
+        from contextengine.db.postgres import PostgresDatabase
+
+        db = PostgresDatabase(settings)
+        pg_store = PostgresBackedStore(db, readonly=readonly)
+        try:
+            pg_store.load_from_postgres()
+            return pg_store
+        except Exception as exc:
+            logger.warning("PostgreSQL unavailable (%s); falling back to InMemoryStore", exc)
+            db.close()
+    return InMemoryStore()

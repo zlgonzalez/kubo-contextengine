@@ -1,13 +1,19 @@
-"""Ontology-generated parameterized graph query templates and read-only raw query validator."""
+"""Ontology-generated parameterized graph query templates and hardened read-only raw query validator."""
 
 from __future__ import annotations
 
 import re
 
-WRITE_KEYWORDS_RE = re.compile(
-    r"\b(CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|INSERT|UPDATE|TRUNCATE|GRANT|REVOKE|COPY|CALL)\b",
+FORBIDDEN_KEYWORDS_RE = re.compile(
+    r"\b("
+    r"CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|INSERT|UPDATE|TRUNCATE|"
+    r"GRANT|REVOKE|COPY|CALL|DO|EXECUTE|PREPARE|DEALLOCATE|VACUUM|ANALYZE|"
+    r"LOCK|LISTEN|NOTIFY|LOAD|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|PG_TERMINATE_BACKEND|"
+    r"AG_CATALOG"
+    r")\b",
     re.IGNORECASE,
 )
+COMMENT_OR_DOLLAR_RE = re.compile(r"(--|/\*|\*/|//|\$)")
 LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
 
 ALLOWED_TEMPLATES = frozenset(
@@ -24,21 +30,25 @@ def validate_readonly_raw_query(query: str, max_limit: int = 200) -> str:
     stripped = query.strip()
     if not stripped:
         raise RawQueryValidationError("Query must not be empty")
+    if COMMENT_OR_DOLLAR_RE.search(stripped):
+        raise RawQueryValidationError("Comments and dollar-quote tokens are forbidden in raw queries")
     if ";" in stripped.rstrip(";"):
         raise RawQueryValidationError("Multiple SQL/Cypher statements are forbidden")
     stripped = stripped.rstrip(";").strip()
 
-    if WRITE_KEYWORDS_RE.search(stripped):
-        raise RawQueryValidationError("Write or DDL keywords are forbidden in read-only query mode")
+    if FORBIDDEN_KEYWORDS_RE.search(stripped):
+        raise RawQueryValidationError("Write, DDL, or restricted function keywords are forbidden")
 
     upper_start = stripped.upper()
     if not (upper_start.startswith("MATCH ") or upper_start.startswith("SELECT ")):
         raise RawQueryValidationError("Raw read-only queries must start with MATCH or SELECT")
 
-    m = LIMIT_RE.search(stripped)
-    if m is None:
+    matches = list(LIMIT_RE.finditer(stripped))
+    if not matches:
         return f"{stripped} LIMIT {max_limit}"
-    requested = int(m.group(1))
+    if len(matches) > 1:
+        raise RawQueryValidationError("Multiple LIMIT clauses are not allowed")
+    requested = int(matches[0].group(1))
     if requested > max_limit:
         return LIMIT_RE.sub(f"LIMIT {max_limit}", stripped, count=1)
     return stripped

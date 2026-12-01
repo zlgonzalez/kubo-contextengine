@@ -52,20 +52,40 @@ class AIGatewayClient:
         sleep_fn: Any = time.sleep,
     ) -> None:
         self.settings = settings
+        self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=settings.ai_gateway_timeout_s)
         self._sleep = sleep_fn
         self.call_count = 0
 
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> AIGatewayClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.settings.ai_gateway_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.ai_gateway_api_key}"
+            api_key = self.settings.ai_gateway_api_key.get_secret_value()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
-    def _post_with_retry(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _post_with_retry(
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        max_retries_override: int | None = None,
+    ) -> dict[str, Any]:
         url = f"{self.settings.ai_gateway_base_url.rstrip('/')}/{path.lstrip('/')}"
         last_err: Exception | None = None
-        max_attempts = max(1, self.settings.ai_gateway_max_retries + 1)
+        retries = self.settings.ai_gateway_max_retries if max_retries_override is None else max_retries_override
+        max_attempts = max(1, retries + 1)
 
         for attempt in range(max_attempts):
             try:
@@ -90,14 +110,18 @@ class AIGatewayClient:
 
         raise GatewayError(f"Gateway call failed: {last_err}", retryable=True)
 
-    def embed(self, text: str, purpose: str = "search") -> EmbeddingResult:
+    def embed(
+        self, text: str, purpose: str = "search", *, max_retries_override: int | None = None
+    ) -> EmbeddingResult:
         """Compute an embedding via the configured gateway model for the requested purpose."""
         model = (
             self.settings.linkage_embedding_model
             if purpose == "linkage"
             else self.settings.embedding_model
         )
-        data = self._post_with_retry("embeddings", {"model": model, "input": text})
+        data = self._post_with_retry(
+            "embeddings", {"model": model, "input": text}, max_retries_override=max_retries_override
+        )
         try:
             vector = data["data"][0]["embedding"]
             if not isinstance(vector, list) or not vector:
