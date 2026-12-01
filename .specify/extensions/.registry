@@ -1,0 +1,86 @@
+{
+  "schema_version": "1.0",
+  "extensions": {
+    "git": {
+      "version": "1.0.9",
+      "source": "local",
+      "manifest_hash": "sha256:b0875c95d7f683fe9c28561c5e106ead552d9f26c50e8ce8d54d9d176a1226c9",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "agy": [
+          "speckit.git.feature",
+          "speckit.git.validate",
+          "speckit.git.remote",
+          "speckit.git.initialize",
+          "speckit.git.commit"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-12-01T01:28:39.613816+00:00"
+    },
+    "speckit-implement": {
+      "version": "0.3.0",
+      "source": "local",
+      "manifest_hash": "sha256:3d5c73b2c224fa5798b6542833e4e59455dfc7b0e0079a75317d7baa85b1232e",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "agy": [
+          "speckit.speckit-implement.before",
+          "speckit.speckit-implement.after"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-12-01T01:32:27.471059+00:00"
+    },
+    "speckit-plan": {
+      "version": "0.1.0",
+      "source": "local",
+      "manifest_hash": "sha256:39b9d743d7b972dadb143d2efb59035fe2f9b594f7bea7168d4d9703c4d3e6fa",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "agy": [
+          "speckit.speckit-plan.before",
+          "speckit.speckit-plan.after"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-12-01T01:32:27.673080+00:00"
+    },
+    "speckit-specify": {
+      "version": "0.1.0",
+      "source": "local",
+      "manifest_hash": "sha256:7708ecbefaa48f444c79d1c011fab38304930dd5488fbda426ae2a6e6c193102",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "agy": [
+          "speckit.speckit-specify.before",
+          "speckit.speckit-specify.after"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-12-01T01:32:27.867123+00:00"
+    },
+    "blueprint-index": {
+      "version": "0.3.0",
+      "source": "local",
+      "manifest_hash": "sha256:2baee50f15224dc144ed184bea9e63f61c6ac466953fdfdd64cd4d89517dd394",
+      "enabled": true,
+      "priority": 10,
+      "registered_commands": {
+        "agy": [
+          "speckit.blueprint-index.init",
+          "speckit.blueprint-index.status",
+          "speckit.blueprint-index.distill",
+          "speckit.blueprint-index.remap",
+          "speckit.blueprint-index.recover"
+        ]
+      },
+      "registered_skills": [],
+      "installed_at": "2026-12-01T01:32:42.630095+00:00"
+    }
+  }
+}

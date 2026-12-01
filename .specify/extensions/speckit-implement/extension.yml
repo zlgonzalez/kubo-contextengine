@@ -1,0 +1,31 @@
+schema_version: "1.0"
+
+extension:
+  id: speckit-implement
+  name: "Implement Lifecycle Hooks"
+  version: "0.3.0"
+  description: "Before and after lifecycle hooks for /speckit.implement; pre-hook generates integration tests from the spec and post-hook runs kubo-quality-gate and agy-parallel-review"
+
+requires:
+  speckit_version: ">=0.1.0"
+
+provides:
+  commands:
+    - name: speckit.speckit-implement.before
+      file: commands/speckit.speckit-implement.before.md
+      description: "Generate integration tests from the spec before implementation begins"
+    - name: speckit.speckit-implement.after
+      file: commands/speckit.speckit-implement.after.md
+      description: "Run kubo-quality-gate and agy-parallel-review after /speckit.implement"
+
+hooks:
+  before_implement:
+    command: speckit.speckit-implement.before
+    optional: false
+    prompt: "Generate integration tests from the spec before implementation?"
+    description: "Generate integration tests from the feature spec before implementation"
+  after_implement:
+    command: speckit.speckit-implement.after
+    optional: false
+    prompt: "Run kubo-quality-gate (tests & mutation audit) and agy-parallel-review (multi-persona code review)?"
+    description: "Run kubo-quality-gate and agy-parallel-review after /speckit.implement"
