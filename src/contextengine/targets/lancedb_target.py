@@ -68,7 +68,12 @@ class LanceDBTarget:
 
     def close(self) -> None:
         with self._lock:
+            conn = self._lancedb_conn
             self._lancedb_conn = None
+        if conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def __enter__(self) -> LanceDBTarget:
         return self

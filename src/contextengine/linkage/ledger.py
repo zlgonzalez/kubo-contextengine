@@ -162,8 +162,15 @@ class LinkageLedger:
                 prior["status"] = "overridden"
 
             new_id = str(uuid.uuid4())
-            node_a = prior["node_a_id"] if prior else (item["mention_id"] or review_id)
-            node_b = target_node_id or (prior.get("node_b_id") if prior else None)
+            first_cand = (item.get("candidates") or [{}])[0]
+            node_a = (
+                prior["node_a_id"]
+                if prior
+                else (first_cand.get("node_a_id") or item.get("mention_id") or review_id)
+            )
+            node_b = target_node_id or (
+                prior.get("node_b_id") if prior else first_cand.get("node_b_id")
+            )
             if item["kind"] == "pair" and node_b:
                 node_a, node_b = canonical_pair(node_a, node_b)
 
@@ -334,6 +341,12 @@ class LinkageLedger:
                     self.store.edges.pop(eid, None)
                 mention = self.store.mentions.get(dec["mention_id"])
                 if mention is not None:
-                    mention["link_status"] = "unlinked"
+                    old_node = mention.get("linked_node_id")
+                    if old_node:
+                        norm = mention.get("surface_text", "").strip().lower()
+                        alias_rec = self.store.aliases.get((old_node, norm))
+                        if alias_rec and alias_rec.get("source") == "confirmed_mention":
+                            self.store.aliases.pop((old_node, norm), None)
+                    mention["link_status"] = "review"
                     mention["linked_node_id"] = None
             return dec

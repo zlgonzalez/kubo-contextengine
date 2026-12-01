@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,9 @@ from contextengine.registry.models import (
 
 _SENSITIVE_KEY_TOKENS = ("password", "passwd", "secret", "token", "apikey", "privatekey", "credential", "auth")
 _ALLOWED_SECRET_REF_PREFIXES = ("env://", "vault://", "secret://")
+_SECRET_VALUE_RE = re.compile(
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,})"
+)
 
 
 def _normalize_key(key: str) -> str:
@@ -50,6 +54,11 @@ def validate_no_raw_secrets(config: Any, path: str = "") -> None:
                 if _has_embedded_uri_password(stripped):
                     raise SchemaValidationError(
                         f"URI with embedded password rejected at source config key {full_key!r}; "
+                        "use an env:// or vault:// reference instead."
+                    )
+                if _SECRET_VALUE_RE.search(stripped):
+                    raise SchemaValidationError(
+                        f"Raw secret pattern rejected at source config key {full_key!r}; "
                         "use an env:// or vault:// reference instead."
                     )
                 if any(tok in key_norm for tok in _SENSITIVE_KEY_TOKENS):

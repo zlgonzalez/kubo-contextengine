@@ -82,9 +82,13 @@ class PostgresBackedStore(InMemoryStore):
 
     def load_from_postgres(self, *, principals: list[str] | None = None) -> None:
         """Hydrate registry and graph_mirror state under REPEATABLE READ outside self.lock, then swap atomically."""
-        ctx = self.db.ro_connection(principals=principals) if self.readonly else self.db.rw_connection()
-        with ctx as conn, conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        if self.readonly:
+            ctx = self.db.ro_connection(principals=principals, repeatable_read=True)
+        else:
+            ctx = self.db.rw_connection()
+        with ctx as conn, conn.cursor() as cur:
+            if not self.readonly:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
             cur.execute(
                 "SELECT id::text, name, version, status, attributes, key_fields, aliases, "

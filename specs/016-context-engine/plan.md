@@ -159,3 +159,25 @@ No constitution violations requiring waiver. Key intentional design choices and 
 | Dual Apache AGE + `graph_mirror` SQL tables in same PG DB | Sub-3s p95 ACL-filtered queries and sub-quadratic blocking at 10M rows require GIN (`pg_trgm`, `allowed_principals`) indexes alongside Cypher traversals | AGE-only cannot use Postgres GIN/trigram indexes for fuzzy blocking or array ACL pushdown |
 | Dynamic resolved view at query time (not pre-materialized `Resolved<Type>` vertices) | FR-046 requires omitting restricted cluster members per requesting user | Pre-materialized golden vertices would leak attributes from restricted sources |
 | Pluggable `LinkageEngine` (SQL default + optional Splink adapter) | SQL handles incremental single-node updates at 10M rows with zero extra infra; Splink supports EM-trained weights when needed | Splink-only adds DuckDB sync overhead on every incremental row change |
+
+
+---
+
+## Security, RLS & Implementation Hardening Sync (Migrations 002–004)
+
+The following refinements from multi-persona security/systems audits are active on branch `016-context-engine`:
+
+- **PostgreSQL Fail-Closed RLS (`migrations/002..004`)**:
+  - `FORCE ROW LEVEL SECURITY` enabled on `graph_mirror.{vertex,edge,alias}` and `extraction.mention` using the GIN-indexable predicate `allowed_principals && acl.current_principals()`.
+  - `pg_catalog.set_config(text, text, boolean)` is revoked from `PUBLIC` and `context_engine_ro`; read-only sessions bind per-request principals via `SECURITY DEFINER` `acl.set_request_principals(TEXT[])` inside `PostgresDatabase.ro_connection()`.
+  - `context_engine_ro` has column-level `SELECT` on non-secret `registry.source` metadata and `EXECUTE` on `SECURITY DEFINER` `acl.resolve_user_principals(TEXT, TEXT)`, while `acl.*`, `query.audit_log`, `linkage.{decision,review_queue}`, `extraction.chunk_cache`, and `graph_mirror.identity_cluster` are revoked.
+  - `linkage.decision.ruleset_id` is nullable to accommodate manual human adjudication decisions.
+- **HTTP & Streamable HTTP MCP Auth (`MCPAuthMiddleware`)**:
+  - `kubo-ctx serve --api --mcp http` mounts `/mcp` behind `MCPAuthMiddleware` (offloading JWT/JWKS verification via `anyio.to_thread.run_sync`, rejecting missing/duplicate `Authorization` headers, propagating `VerifiedPrincipal` via `ContextVar`) and runs `mcp_server.session_manager.run()` inside the parent FastAPI `AsyncExitStack` lifespan.
+  - Ambient `CONTEXTENGINE_AUTH_TOKEN` is restricted to `stdio` transport only; CLI `--as` impersonation, `.env` loading, and Swagger `/docs` are restricted to `CONTEXTENGINE_ENV=dev`.
+  - `METRICS_AUTH_REQUIRED=true` enforces OIDC Bearer auth on `/metrics`.
+- **Secret Hygiene & Concurrency**:
+  - `RegistryStore.register_source()` rejects literal secrets, URI-embedded passwords, and secret value patterns (`AKIA...`, `sk-...`, PEM private keys), requiring `env://` or `vault://` references.
+  - All `InMemoryStore` mutations, linkage evaluations, and cluster recomputations are guarded by `store.lock`; `AclSyncManager` serializes external LanceDB ACL callbacks per `(source_id, source_item_id)` to prevent out-of-order re-grants; `SyncRunner` prunes only stale chunk IDs on document shrink and cleans modified chunks prior to re-linking.
+- **Milestone Scope Note**:
+  - Core domain engines, migrations (`001`–`004`), `PostgresDatabase`, `AgeGraphClient`, `IcebergSourceConnector`, `PostgresBackedStore`, FastAPI/MCP servers, and 34 unit/contract/integration/security/e2e tests are implemented and verified. Live PG/AGE/LanceDB write-through repositories, OAuth Google Drive/Chat network clients, and CocoIndex runtime flow wrappers remain tracked for Phase 2 live-stack integration.

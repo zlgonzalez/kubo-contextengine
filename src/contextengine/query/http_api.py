@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Request, Response
@@ -16,30 +16,30 @@ from contextengine.query.service import QueryError, QueryService
 
 
 class SearchRequest(BaseModel):
-    query: str
-    source_types: list[str] | None = None
-    entity_ids: list[str] | None = None
-    entity_type: str | None = None
-    owner: str | None = None
-    time_from: str | None = None
-    time_to: str | None = None
+    query: str = Field(min_length=1, max_length=2000)
+    source_types: list[str] | None = Field(default=None, max_length=50)
+    entity_ids: list[str] | None = Field(default=None, max_length=50)
+    entity_type: str | None = Field(default=None, max_length=128)
+    owner: str | None = Field(default=None, max_length=256)
+    time_from: str | None = Field(default=None, max_length=64)
+    time_to: str | None = Field(default=None, max_length=64)
     view: str = "resolved"
     limit: int = Field(default=10, ge=1, le=50)
-    cursor: str | None = None
+    cursor: str | None = Field(default=None, max_length=128)
 
 
 class EntitySearchRequest(BaseModel):
-    query: str | None = None
-    entity_type: str | None = None
-    key: str | None = None
+    query: str | None = Field(default=None, max_length=500)
+    entity_type: str | None = Field(default=None, max_length=128)
+    key: str | None = Field(default=None, max_length=256)
     filters: dict[str, Any] | None = None
     view: str = "resolved"
     limit: int = Field(default=10, ge=1, le=50)
 
 
 class NeighborsRequest(BaseModel):
-    entity_id: str
-    relationship_types: list[str] | None = None
+    entity_id: str = Field(min_length=1, max_length=256)
+    relationship_types: list[str] | None = Field(default=None, max_length=50)
     direction: str = "both"
     include_mentions: bool = False
     max_hops: int = 1
@@ -48,9 +48,9 @@ class NeighborsRequest(BaseModel):
 
 
 class PathsRequest(BaseModel):
-    from_entity_id: str
-    to_entity_id: str
-    relationship_types: list[str] | None = None
+    from_entity_id: str = Field(min_length=1, max_length=256)
+    to_entity_id: str = Field(min_length=1, max_length=256)
+    relationship_types: list[str] | None = Field(default=None, max_length=50)
     include_mentions: bool = False
     max_hops: int = 3
     view: str = "resolved"
@@ -58,19 +58,19 @@ class PathsRequest(BaseModel):
 
 
 class ContextRequest(BaseModel):
-    question: str
-    seed_entity_ids: list[str] | None = None
+    question: str = Field(min_length=1, max_length=2000)
+    seed_entity_ids: list[str] | None = Field(default=None, max_length=50)
     view: str = "resolved"
     max_hops: int = 2
     token_budget: int = 4000
 
 
 class GraphQueryRequest(BaseModel):
-    template: str | None = None
+    template: str | None = Field(default=None, max_length=128)
     params: dict[str, Any] = Field(default_factory=dict)
     view: str = "resolved"
     limit: int = 50
-    raw_query: str | None = None
+    raw_query: str | None = Field(default=None, max_length=4000)
 
 
 _ERROR_STATUS_MAP: dict[str, int] = {
@@ -88,27 +88,42 @@ def create_http_app(
     verifier: OIDCVerifier,
     *,
     closeables: list[Any] | None = None,
+    lifespan_contexts: list[Callable[[], Any]] | None = None,
 ) -> FastAPI:
     """Create the read-only FastAPI application enforcing OIDC Bearer JWTs on /v1/*."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
-            yield
-        finally:
-            targets: list[Any] = list(closeables or [])
-            if service.gateway is not None:
-                targets.append(service.gateway)
-            targets.append(service.lancedb)
-            for res in targets:
-                close_fn = getattr(res, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+        async with AsyncExitStack() as stack:
+            for ctx_factory in lifespan_contexts or []:
+                await stack.enter_async_context(ctx_factory())
+            try:
+                yield
+            finally:
+                seen_ids: set[int] = set()
+                targets: list[Any] = [*(closeables or []), service.store, service.lancedb]
+                if service.gateway is not None:
+                    targets.append(service.gateway)
+                for res in targets:
+                    if id(res) in seen_ids:
+                        continue
+                    seen_ids.add(id(res))
+                    close_fn = getattr(res, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
-    app = FastAPI(title="Kubo Context Engine Query API", version="0.1.0", lifespan=lifespan)
+    is_dev = service.settings.env.lower() == "dev"
+    app = FastAPI(
+        title="Kubo Context Engine Query API",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url="/docs" if is_dev else None,
+        redoc_url="/redoc" if is_dev else None,
+        openapi_url="/openapi.json" if is_dev else None,
+    )
 
     @app.exception_handler(AuthError)
     async def _handle_auth_error(_request: Request, _exc: AuthError) -> JSONResponse:
@@ -131,7 +146,9 @@ def create_http_app(
         return {"status": "ok"}
 
     @app.get("/metrics")
-    async def metrics() -> Response:
+    async def metrics(authorization: str | None = Header(default=None)) -> Response:
+        if service.settings.metrics_auth_required:
+            verifier.verify_bearer_header(authorization)
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/ontology")

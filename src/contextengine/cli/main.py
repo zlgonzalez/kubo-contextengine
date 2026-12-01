@@ -404,14 +404,24 @@ def serve(
         if api or mcp == "http":
             import uvicorn
 
-            http_app = create_http_app(service, verifier, closeables=[store])
+            lifespan_contexts: list[Any] = []
+            mcp_subapp: Any = None
             if mcp == "http":
                 mcp_server = ContextEngineMCPServer(
                     service, verifier=verifier, transport="http"
-                ).build_fastmcp()
+                ).build_fastmcp(streamable_http_path="/", host=host)
                 streamable_app = getattr(mcp_server, "streamable_http_app", None)
                 if callable(streamable_app):
-                    http_app.mount("/mcp", MCPAuthMiddleware(streamable_app(), verifier))
+                    mcp_subapp = streamable_app()
+                    session_mgr = getattr(mcp_server, "session_manager", None)
+                    if session_mgr is not None and callable(getattr(session_mgr, "run", None)):
+                        lifespan_contexts.append(session_mgr.run)
+
+            http_app = create_http_app(
+                service, verifier, closeables=[store], lifespan_contexts=lifespan_contexts
+            )
+            if mcp_subapp is not None:
+                http_app.mount("/mcp", MCPAuthMiddleware(mcp_subapp, verifier))
             uvicorn.run(http_app, host=host, port=port)
             return
 

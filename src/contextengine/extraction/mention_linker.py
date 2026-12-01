@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 from contextengine.db.backend import InMemoryStore
 from contextengine.extraction.dictionary import AliasDictionaryMatcher
@@ -446,26 +447,34 @@ class MentionLinker:
                 if r.get("mention_id") in deleted_mids and r["status"] == "pending":
                     r["status"] = "invalidated"
 
-    def cleanup_source_item(self, source_item_id: str) -> None:
+    def cleanup_source_item(self, source_item_id: str, *, source_id: str | None = None) -> None:
         """Remove Chunk vertices, MENTIONS, extracted edges, orphan aliases, and unstructured-only vertices."""
         from contextengine.linkage.clusters import ClusterManager
+
+        def _matches_item(rec: dict[str, Any]) -> bool:
+            if rec.get("source_item_id") != source_item_id:
+                return False
+            return source_id is None or rec.get("source_id") in {None, source_id}
 
         with self.store.lock:
             chunk_ids = [
                 nid
                 for nid, v in self.store.vertices.items()
-                if v["entity_type"] == "Chunk" and v.get("source_item_id") == source_item_id
+                if v["entity_type"] == "Chunk" and _matches_item(v)
             ]
             for cid in chunk_ids:
                 self.store.vertices.pop(cid, None)
             for eid in [
                 eid
                 for eid, e in self.store.edges.items()
-                if e.get("source_item_id") == source_item_id and e.get("origin") == "extracted"
+                if _matches_item(e) and e.get("origin") == "extracted"
             ]:
                 self.store.edges.pop(eid, None)
             deleted_mention_ids = [
-                mid for mid, m in self.store.mentions.items() if m.get("source_item_id") == source_item_id
+                mid
+                for mid, m in self.store.mentions.items()
+                if m.get("source_item_id") == source_item_id
+                and (source_id is None or m.get("chunk_id") in set(chunk_ids) or m.get("source_id") == source_id)
             ]
             for mid in deleted_mention_ids:
                 self.store.mentions.pop(mid, None)
@@ -476,7 +485,7 @@ class MentionLinker:
             deleted_nodes = [
                 nid
                 for nid, v in self.store.vertices.items()
-                if v.get("origin") == "extracted" and v.get("source_item_id") == source_item_id
+                if v.get("origin") == "extracted" and _matches_item(v)
             ]
             cm = ClusterManager(self.store)
             for nid in deleted_nodes:

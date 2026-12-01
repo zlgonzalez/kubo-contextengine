@@ -74,18 +74,13 @@ class AgeGraphClient:
             (self.graph_name, safe_label),
         )
         if cursor.fetchone() is None:
-            cursor.execute("SAVEPOINT sp_create_vlabel")
             try:
-                cursor.execute("SELECT ag_catalog.create_vlabel(%s, %s)", (self.graph_name, safe_label))
+                with cursor.connection.transaction():
+                    cursor.execute("SELECT ag_catalog.create_vlabel(%s, %s)", (self.graph_name, safe_label))
             except Exception as exc:
                 sqlstate = getattr(exc, "sqlstate", None)
-                if sqlstate == "42P07" or "already exists" in str(exc).lower():
-                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_vlabel")
-                else:
-                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_vlabel")
-                    cursor.execute("RELEASE SAVEPOINT sp_create_vlabel")
+                if sqlstate != "42P07" and "already exists" not in str(exc).lower():
                     raise
-            cursor.execute("RELEASE SAVEPOINT sp_create_vlabel")
 
     def ensure_elabel(self, cursor: Any, label: str) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="edge label")
@@ -100,18 +95,13 @@ class AgeGraphClient:
             (self.graph_name, safe_label),
         )
         if cursor.fetchone() is None:
-            cursor.execute("SAVEPOINT sp_create_elabel")
             try:
-                cursor.execute("SELECT ag_catalog.create_elabel(%s, %s)", (self.graph_name, safe_label))
+                with cursor.connection.transaction():
+                    cursor.execute("SELECT ag_catalog.create_elabel(%s, %s)", (self.graph_name, safe_label))
             except Exception as exc:
                 sqlstate = getattr(exc, "sqlstate", None)
-                if sqlstate == "42P07" or "already exists" in str(exc).lower():
-                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_elabel")
-                else:
-                    cursor.execute("ROLLBACK TO SAVEPOINT sp_create_elabel")
-                    cursor.execute("RELEASE SAVEPOINT sp_create_elabel")
+                if sqlstate != "42P07" and "already exists" not in str(exc).lower():
                     raise
-            cursor.execute("RELEASE SAVEPOINT sp_create_elabel")
 
     def execute_cypher(
         self,

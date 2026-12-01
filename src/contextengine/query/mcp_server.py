@@ -24,16 +24,32 @@ class MCPAuthMiddleware:
         self.verifier = verifier
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http":
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
             await self.app(scope, receive, send)
             return
 
-        raw_headers = dict(scope.get("headers") or [])
-        auth_bytes = raw_headers.get(b"authorization")
-        auth_header = auth_bytes.decode("latin-1") if auth_bytes else None
+        if scope_type not in {"http", "websocket"}:
+            return
+
+        auth_headers = [
+            v.decode("latin-1")
+            for k, v in (scope.get("headers") or [])
+            if k.lower() == b"authorization"
+        ]
+        auth_header = auth_headers[0] if len(auth_headers) == 1 else None
         try:
-            principal = self.verifier.verify_bearer_header(auth_header)
+            if len(auth_headers) != 1:
+                raise AuthError("Missing or duplicate Authorization header")
+            import anyio
+
+            principal = await anyio.to_thread.run_sync(
+                self.verifier.verify_bearer_header, auth_header
+            )
         except AuthError:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 4401})
+                return
             body = json.dumps(
                 {"error": {"code": "FORBIDDEN", "message": "Invalid or missing Bearer token"}}
             ).encode("utf-8")
@@ -148,14 +164,26 @@ class ContextEngineMCPServer:
         except QueryError as exc:
             return exc.to_dict()
 
-    def build_fastmcp(self) -> Any:
+    def build_fastmcp(
+        self,
+        *,
+        streamable_http_path: str = "/",
+        host: str = "127.0.0.1",
+    ) -> Any:
         """Build a live FastMCP / MCPServer instance with all 9 contracted tools registered."""
         try:
             from mcp.server.fastmcp import FastMCP as MCPCls  # type: ignore[attr-defined]
         except ImportError:
             from mcp.server.mcpserver import MCPServer as MCPCls
 
-        mcp = MCPCls("kubo-contextengine")
+        try:
+            mcp = MCPCls(
+                "kubo-contextengine",
+                host=host,
+                streamable_http_path=streamable_http_path,
+            )
+        except TypeError:
+            mcp = MCPCls("kubo-contextengine")
 
         @mcp.tool()
         def describe_ontology() -> dict[str, Any]:

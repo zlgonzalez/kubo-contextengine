@@ -620,14 +620,15 @@ def test_pass2_mcp_http_auth_set_config_shrink_undo_and_hygiene(monkeypatch: pyt
     assert len(remaining) == 2
     assert {c.text for c in remaining} == {"First paragraph", "Second paragraph"}
 
-    # 4. undo_decision removes SAME_AS edge and splits cluster (SYS-06 / SPEC-05)
+    # 4. accept_review creates SAME_AS between u1 and u2 (from candidates), and undo_decision splits cluster (SYS-06 / SPEC-05)
     mirror = AgeMirrorTarget(store)
     _put_vertex(mirror, node_id="u1", label="U1", allowed_principals=["user:alice@acme.com"])
     _put_vertex(mirror, node_id="u2", label="U2", allowed_principals=["user:alice@acme.com"])
     ledger = LinkageLedger(store)
     rev = ledger.enqueue_review(kind="pair", candidates=[{"node_a_id": "u1", "node_b_id": "u2", "score": 0.7}])
-    dec = ledger.accept_review(rev["review_id"], decided_by="alice", target_node_id="u2")
-    # Pair accept uses prior node_a/node_b or explicit pair; test undo on direct rule decision
+    dec = ledger.accept_review(rev["review_id"], decided_by="alice")
+    assert store.vertices["u1"]["cluster_id"] == store.vertices["u2"]["cluster_id"]
+    # Human precedence blocks rule overwrite
     dec2, _ = ledger.record_rule_decision(
         kind="pair",
         node_a_id="u1",
@@ -638,22 +639,55 @@ def test_pass2_mcp_http_auth_set_config_shrink_undo_and_hygiene(monkeypatch: pyt
         total_score=1.0,
         outcome="match",
     )
-    assert dec2 is not None
-    ClusterManager(store).upsert_same_as_edge(
-        "u1", "u2", decision_id=dec2["decision_id"], score=1.0, outcome="match", ruleset_id="r", ruleset_version=1
-    )
-    assert store.vertices["u1"]["cluster_id"] == store.vertices["u2"]["cluster_id"]
-    ledger.undo_decision(dec2["decision_id"], decided_by="alice")
+    assert dec2 is None
+    # Undo removes SAME_AS and splits cluster
+    ledger.undo_decision(dec["decision_id"], decided_by="alice")
     assert store.vertices["u1"]["cluster_id"] != store.vertices["u2"]["cluster_id"]
-    _ = dec
 
     # 5. Secret validation blocks URI passwords & list-nested secrets; TLS check is case-insensitive (HYG-02/03)
     with pytest.raises(SchemaValidationError, match="embedded password"):
         reg.register_source(
             SourceSpec(name="pgbad", source_type="iceberg", config={"url": "postgresql://u:secret@db.prod/app"})
         )
+    with pytest.raises(SchemaValidationError, match="secret pattern"):
+        reg.register_source(
+            SourceSpec(name="awsbad", source_type="iceberg", config={"note": "AKIAIOSFODNN7EXAMPLE"})
+        )
     with pytest.raises(ValueError, match="https://"):
         Settings(ai_gateway_base_url="HTTP://remote.example.com/v1")
     with pytest.raises(ValueError, match="sslmode"):
         Settings(pg_rw_dsn="postgresql://u:p@db.prod.example.com:5432/ctx")
+
+    # 6. METRICS_AUTH_REQUIRED enforces Bearer auth on /metrics (SEC-02)
+    sec_settings = Settings(
+        oidc_issuer="https://idp.example.com",
+        oidc_audience="ctx-api",
+        metrics_auth_required=True,
+    )
+    sec_app = create_http_app(QueryService(store, lancedb, settings=sec_settings), verifier)
+    sec_client = TestClient(sec_app)
+    assert sec_client.get("/metrics").status_code == 401
+    assert sec_client.get("/metrics", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
+    assert sec_client.get("/docs").status_code == 404
+
+    # 7. Duplicate Authorization headers rejected by MCPAuthMiddleware (SEC-02)
+    sent_dup: list[dict[str, Any]] = []
+
+    async def fake_send_dup(msg: dict[str, Any]) -> None:
+        sent_dup.append(msg)
+
+    asyncio.run(
+        mw(
+            {
+                "type": "http",
+                "headers": [
+                    (b"authorization", f"Bearer {tok}".encode()),
+                    (b"authorization", f"Bearer {tok}".encode()),
+                ],
+            },
+            fake_receive,
+            fake_send_dup,
+        )
+    )
+    assert sent_dup[0]["status"] == 401
 

@@ -1,7 +1,8 @@
-"""Source ACL snapshot & principal_group sync with denormalized allowed_principals propagation."""
+"""Source ACL snapshot & principal_group sync with serialized, source-scoped propagation."""
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from contextengine.db.backend import InMemoryStore
@@ -13,9 +14,19 @@ class AclSyncManager:
     def __init__(self, store: InMemoryStore, on_acl_change: Any = None) -> None:
         self.store = store
         self._on_acl_change = on_acl_change
+        self._key_locks_guard = threading.Lock()
+        self._key_locks: dict[tuple[str, str], threading.Lock] = {}
+
+    def _get_key_lock(self, key: tuple[str, str]) -> threading.Lock:
+        with self._key_locks_guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
 
     def set_item_acl(self, source_id: str, source_item_id: str, allowed_principals: list[str]) -> bool:
-        """Update acl.item_acl and propagate scoped by (source_id, source_item_id); callback runs outside lock."""
+        """Update acl.item_acl and propagate scoped by (source_id, source_item_id) without out-of-order races."""
         normalized = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         key = (source_id, source_item_id)
         with self.store.lock:
@@ -28,12 +39,11 @@ class AclSyncManager:
                     if v.get("source_id") == source_id and v.get("source_item_id") == source_item_id:
                         v["allowed_principals"] = list(normalized)
                         affected_nodes.add(v["node_id"])
-                    # Update matching property_provenance entries scoped by (source_id, source_item_id)
                     for prov_list in (v.get("property_provenance") or {}).values():
                         for entry in prov_list:
-                            entry_sid = entry.get("source_id")
-                            if entry.get("source_item_id") == source_item_id and (
-                                entry_sid is None or entry_sid == source_id
+                            if (
+                                entry.get("source_id") == source_id
+                                and entry.get("source_item_id") == source_item_id
                             ):
                                 entry["allowed_principals"] = list(normalized)
 
@@ -42,16 +52,16 @@ class AclSyncManager:
                         e["allowed_principals"] = list(normalized)
 
                 for alias_rec in self.store.aliases.values():
-                    alias_sid = alias_rec.get("source_id")
-                    if alias_rec.get("source_item_id") == source_item_id and (
-                        alias_sid is None or alias_sid == source_id
+                    if (
+                        alias_rec.get("source_id") == source_id
+                        and alias_rec.get("source_item_id") == source_item_id
                     ):
                         alias_rec["allowed_principals"] = list(normalized)
 
-                # Recompute incident SAME_AS edges as strict intersection of endpoint principals
+                # Recompute incident SAME_AS & POSSIBLE_SAME_AS edges as strict endpoint intersection
                 if affected_nodes:
                     for e in self.store.edges.values():
-                        if e["edge_type"] == "SAME_AS" and (
+                        if e["edge_type"] in {"SAME_AS", "POSSIBLE_SAME_AS"} and (
                             e["from_node_id"] in affected_nodes or e["to_node_id"] in affected_nodes
                         ):
                             va = self.store.vertices.get(e["from_node_id"])
@@ -61,9 +71,13 @@ class AclSyncManager:
                                 & set((vb or {}).get("allowed_principals", []))
                             )
 
-        # Invoke external callback (e.g., LanceDBTarget / cache invalidation) OUTSIDE self.store.lock (SYS-09)
+        # Serialize external callback per (source_id, source_item_id) and re-read latest state (SYS-P3-03)
         if changed and self._on_acl_change is not None:
-            self._on_acl_change(source_id, source_item_id, normalized)
+            key_lock = self._get_key_lock(key)
+            with key_lock:
+                with self.store.lock:
+                    latest = list(self.store.item_acls.get(key, normalized))
+                self._on_acl_change(source_id, source_item_id, latest)
         return changed
 
     def set_user_principals(self, user_id: str, principals: list[str]) -> None:

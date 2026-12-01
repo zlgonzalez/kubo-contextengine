@@ -100,10 +100,11 @@ class SyncRunner:
             stats.chunks_deleted += self.lancedb.delete_by_source_item(
                 item.source_item_id, source_id=source_rec["id"]
             )
-            self.mention_linker.cleanup_source_item(item.source_item_id)
+            self.mention_linker.cleanup_source_item(item.source_item_id, source_id=source_rec["id"])
             return
 
-        self.acl_sync.set_item_acl(source_rec["id"], item.source_item_id, item.allowed_principals)
+        norm_principals = sorted({p.strip().lower() for p in item.allowed_principals if p.strip()})
+        self.acl_sync.set_item_acl(source_rec["id"], item.source_item_id, norm_principals)
 
         # If Google Sheet tabs have active mappings, project them via MappingEngine too (FR-029)
         for tab_name, rows in item.sheet_tabs.items():
@@ -164,6 +165,9 @@ class SyncRunner:
         # Commit graph + LanceDB together once all gateway calls succeeded
         chunks_to_upsert: list[ChunkRecord] = []
         with self.store.lock:
+            # Remove prior Chunk vertices / MENTIONS for modified chunks before re-linking (SYS-P3-05)
+            if staged:
+                self.mention_linker.cleanup_chunks([c.chunk_id for c, _, _ in staged])
             for chunk, payload, ext_ver in staged:
                 link_out = self.mention_linker.link_chunk_extraction(chunk, payload, ext_ver)
                 updated_chunk = replace(

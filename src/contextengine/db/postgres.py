@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -43,8 +42,9 @@ class PostgresDatabase:
                     check=ConnectionPool.check_connection,
                     kwargs={
                         "options": (
-                            f"-c statement_timeout={self.settings.query_statement_timeout_ms} "
-                            "-c lock_timeout=5000"
+                            "-c statement_timeout=300000 "
+                            "-c lock_timeout=5000 "
+                            "-c idle_in_transaction_session_timeout=15000"
                         )
                     },
                     open=True,
@@ -70,7 +70,8 @@ class PostgresDatabase:
                         "options": (
                             "-c default_transaction_read_only=on "
                             f"-c statement_timeout={self.settings.query_statement_timeout_ms} "
-                            "-c lock_timeout=5000"
+                            "-c lock_timeout=5000 "
+                            "-c idle_in_transaction_session_timeout=15000"
                         )
                     },
                     open=True,
@@ -91,18 +92,27 @@ class PostgresDatabase:
                 raise
 
     @contextmanager
-    def ro_connection(self, *, principals: Iterable[str] | None = None) -> Iterator[Any]:
-        """Yield a strictly read-only connection, optionally binding transaction-local RLS principals."""
+    def ro_connection(
+        self,
+        *,
+        principals: Iterable[str] | None = None,
+        repeatable_read: bool = False,
+    ) -> Iterator[Any]:
+        """Yield a strictly read-only connection inside a transaction with optional RLS principal binding."""
         pool = self._ensure_ro_pool()
         with pool.connection() as conn:
             try:
-                if principals is not None:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT set_config('contextengine.principals_json', %s, true)",
-                            (json.dumps(sorted(set(principals))),),
-                        )
-                yield conn
+                with conn.transaction():
+                    if repeatable_read:
+                        with conn.cursor() as cur:
+                            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    if principals is not None:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT acl.set_request_principals(%s::text[])",
+                                (sorted(set(principals)),),
+                            )
+                    yield conn
             except BaseException:
                 try:
                     conn.rollback()
@@ -114,10 +124,13 @@ class PostgresDatabase:
         """Apply ordered SQL migrations idempotently under a PostgreSQL advisory lock."""
         target_dir = migrations_dir or MIGRATIONS_DIR
         applied: list[str] = []
+        no_tx_files: list[Path] = []
+
         with self.rw_connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute("SET LOCAL lock_timeout = '60s'")
+                    cur.execute("SET LOCAL statement_timeout = '0'")
                     cur.execute("SELECT pg_advisory_xact_lock(728391041)")
                     cur.execute(
                         """
@@ -135,6 +148,7 @@ class PostgresDatabase:
                             continue
                         sql = sql_file.read_text(encoding="utf-8")
                         if "-- no-transaction" in sql.splitlines()[:3]:
+                            no_tx_files.append(sql_file)
                             continue
                         cur.execute(sql)
                         cur.execute(
@@ -142,6 +156,30 @@ class PostgresDatabase:
                             (sql_file.name,),
                         )
                         applied.append(sql_file.name)
+
+        # Execute non-transactional migrations (e.g., CREATE INDEX CONCURRENTLY) under session advisory lock
+        if no_tx_files:
+            with self.rw_connection() as conn:
+                conn.autocommit = True
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SET lock_timeout = '60s'")
+                        cur.execute("SET statement_timeout = '0'")
+                        cur.execute("SELECT pg_advisory_lock(728391042)")
+                        try:
+                            for sql_file in no_tx_files:
+                                cur.execute(sql_file.read_text(encoding="utf-8"))
+                                cur.execute(
+                                    "INSERT INTO public.contextengine_schema_migrations (filename) "
+                                    "VALUES (%s) ON CONFLICT DO NOTHING",
+                                    (sql_file.name,),
+                                )
+                                applied.append(sql_file.name)
+                        finally:
+                            cur.execute("SELECT pg_advisory_unlock(728391042)")
+                finally:
+                    conn.autocommit = False
+
         return applied
 
     def close(self) -> None:

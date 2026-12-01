@@ -146,11 +146,12 @@ class QueryService:
                     self._rate_windows.pop(k, None)
 
     def _freshness(self) -> dict[str, str]:
-        return {
-            name: str(s["last_sync_at"])
-            for name, s in self.store.sources.items()
-            if s.get("last_sync_at")
-        }
+        with self.store.lock:
+            return {
+                name: str(s["last_sync_at"])
+                for name, s in self.store.sources.items()
+                if s.get("last_sync_at")
+            }
 
     def _visible_cluster_members(self, entity_id: str, principals: set[str]) -> list[str]:
         """Compute ACL-visible cluster members strictly over visible SAME_AS edges (no hidden-bridge merging)."""
@@ -371,12 +372,15 @@ class QueryService:
             except GatewayError:
                 warnings.append("AI gateway unavailable; fell back to full-text search only.")
 
-        # Pre-filter caller-supplied entity_ids by caller visibility to prevent IDOR filter oracle (SEC-09)
+        # Pre-filter & expand caller-supplied entity_ids via caller-visible cluster members (SEC-09 / BLAST-03)
         filtered_entity_ids: list[str] | None = None
         if entity_ids is not None:
-            filtered_entity_ids = [
-                eid for eid in entity_ids if self._visible_cluster_members(eid, principals)
-            ]
+            expanded: set[str] = set()
+            for eid in entity_ids:
+                vis_members = self._visible_cluster_members(eid, principals)
+                if vis_members:
+                    expanded.update(vis_members if view == "resolved" else [eid])
+            filtered_entity_ids = sorted(expanded)
             if not filtered_entity_ids:
                 env = QueryEnvelope(
                     data={"passages": [], "next_cursor": None},
@@ -409,7 +413,7 @@ class QueryService:
             owner=owner,
             time_from=time_from,
             time_to=time_to,
-            view=view,
+            view="raw" if filtered_entity_ids is not None else view,
             limit=offset + capped_limit + 1,
         )
         page = hits[offset : offset + capped_limit]
@@ -797,8 +801,12 @@ class QueryService:
         nodes_out: list[dict[str, Any]] = []
         seen_out_nodes: set[str] = set()
         citations: list[dict[str, Any]] = []
+        with self.store.lock:
+            vertices_snap = {nid: self.store.vertices[nid] for nid in kept_nodes if nid in self.store.vertices}
         for nid in sorted(kept_nodes):
-            v = self.store.vertices[nid]
+            v = vertices_snap.get(nid)
+            if v is None:
+                continue
             out_id = (
                 min(self._visible_cluster_members(nid, principals) or [nid])
                 if view == "resolved"
