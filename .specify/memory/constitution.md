@@ -1,53 +1,38 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# Kubo Context Engine Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Library-First Architecture
+Every core capability (ontology registry, relational-to-graph mapping, record linkage, entity extraction, ACL enforcement, and agent query service) MUST be implemented as a self-contained, independently testable Python package under `src/contextengine/` before exposing it through CLI, MCP, or HTTP wrappers.
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+### II. CLI & Machine-Readable Interfaces
+All operator workflows MUST be accessible via the `kubo-ctx` CLI. Mutating commands MUST support `--dry-run`, all commands MUST support `--json` machine-readable output to `stdout` (with diagnostics to `stderr`), and exit codes MUST follow `contracts/cli-contract.md`.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+### III. Test-First & Contract Verification (NON-NEGOTIABLE)
+Unit, contract, security/ACL, and integration tests MUST be written and verified against `spec.md` and `contracts/` for every user story. Every MCP tool, HTTP endpoint, Cypher query template, and database constraint MUST have automated contract and injection-safety tests.
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+### IV. Zero-Leakage Security & Read-Only Query Isolation
+The agent query layer MUST connect strictly via a read-only database role (`default_transaction_read_only = on`), MUST validate verified end-user credentials on every request, MUST push source-level ACL filters down into storage queries with zero existence leakage, and MUST route all LLM/embedding requests through the configured AI gateway.
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+### V. Idempotent, Observable & Incremental Operations
+Ingestion, extraction, and linkage pipelines MUST be incremental and idempotent (no-change re-runs produce zero writes and zero duplicate records). Every query MUST be audit-logged, and services MUST emit structured logs, Prometheus metrics, and OpenTelemetry traces.
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+## Multi-Repo Constraints & Data Platform Standards
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
+- `kubo-datastack` owns shared infrastructure (PostgreSQL 16 + Apache AGE + `pg_trgm` + `fuzzystrmatch`, Lakekeeper, MinIO/S3, LanceDB, Docker Compose) and MUST preserve `wal_level = logical` for existing RisingWave CDC pipelines within the microVM memory envelope (2.5–4 GB RAM).
+- `kubo-contextengine` owns all Python 3.12+ (`uv`) application code, SQL migrations, CocoIndex flows, CLI, MCP/HTTP query service, and evaluation harness.
+- Feature branches MUST stay synchronized across both repositories via `.specify/multirepo.json`.
 
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
+## Development Workflow & Quality Gates
 
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
+- All feature work follows the Spec Kit lifecycle (`/speckit-specify` → `/speckit-clarify` → `/speckit-plan` → `/speckit-tasks` → `/speckit-implement`).
+- Before merge, all unit, contract, security/ACL, integration, and retrieval evaluation CI gates MUST pass.
 
 ## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
 
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
+This constitution supersedes ad-hoc conventions. Amendments require explicit review, a version bump (MAJOR for breaking principle changes, MINOR for new principles/sections, PATCH for clarifications), and updating `Last Amended` below.
 
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+**Version**: 1.0.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-11-30
 
 <!-- KUBO_SPEC_SYNC_RULE_START -->
 ## Open Feature Spec Synchronization (NON-NEGOTIABLE)

@@ -1,0 +1,21 @@
+name: customer_cross_source
+kind: pair
+engine: sql
+entity_types: [Customer]
+max_block_size: 500
+blocking:
+  - type: normalized_exact
+    field: email_domain
+  - type: trigram
+    field: label
+    min_similarity: 0.45
+comparisons:
+  - field: label
+    comparator: jaro_winkler
+    weight: 0.55
+  - field: email_domain
+    comparator: normalized_exact
+    weight: 0.45
+thresholds:
+  match: 0.85
+  possible: 0.65

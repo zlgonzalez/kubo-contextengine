@@ -1,0 +1,437 @@
+"""Mention-to-entity linker creating MENTIONS edges, review items, and extracted relationships."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+from contextengine.db.backend import InMemoryStore
+from contextengine.extraction.dictionary import AliasDictionaryMatcher
+from contextengine.extraction.extractor import ExtractedMention, ExtractionPayload
+from contextengine.linkage.ledger import LinkageLedger
+from contextengine.linkage.sql_engine import jaro_winkler_similarity, trigram_similarity
+from contextengine.mapping.engine import derive_edge_id, derive_node_id
+from contextengine.targets.lancedb_target import ChunkRecord
+
+
+@dataclass
+class MentionLinkOutcome:
+    linked_entity_ids: list[str] = field(default_factory=list)
+    linked_cluster_ids: list[str] = field(default_factory=list)
+    linked_entity_types: list[str] = field(default_factory=list)
+    mentions_linked: int = 0
+    mentions_queued: int = 0
+    entities_created: int = 0
+    extracted_edges_created: int = 0
+
+
+class MentionLinker:
+    """Resolves unstructured mentions against existing relational/unstructured graph vertices."""
+
+    def __init__(
+        self,
+        store: InMemoryStore,
+        *,
+        link_threshold: float = 0.85,
+        review_threshold: float = 0.55,
+        ambiguity_margin: float = 0.08,
+        min_extraction_confidence: float = 0.65,
+    ) -> None:
+        self.store = store
+        self.ledger = LinkageLedger(store)
+        self.dictionary = AliasDictionaryMatcher(store)
+        self.link_threshold = link_threshold
+        self.review_threshold = review_threshold
+        self.ambiguity_margin = ambiguity_margin
+        self.min_extraction_confidence = min_extraction_confidence
+
+    def _find_candidates(self, mention: ExtractedMention) -> list[tuple[str, float]]:
+        surface = mention.surface_text.strip().lower()
+        scored: dict[str, float] = {}
+
+        # 1. Exact/alias match on graph_mirror.alias
+        for (nid, norm_alias), alias_rec in self.store.aliases.items():
+            if alias_rec["entity_type"] != mention.entity_type:
+                continue
+            if norm_alias == surface:
+                scored[nid] = 1.0
+            else:
+                sim = max(
+                    jaro_winkler_similarity(surface, norm_alias),
+                    trigram_similarity(surface, norm_alias),
+                )
+                if sim >= self.review_threshold:
+                    scored[nid] = max(scored.get(nid, 0.0), sim)
+
+        # 2. Label match on graph_mirror.vertex
+        for nid, v in self.store.vertices.items():
+            if v["entity_type"] != mention.entity_type:
+                continue
+            label_norm = v["label"].strip().lower()
+            if label_norm == surface:
+                scored[nid] = 1.0
+            else:
+                sim = max(
+                    jaro_winkler_similarity(surface, label_norm),
+                    trigram_similarity(surface, label_norm),
+                )
+                if sim >= self.review_threshold:
+                    scored[nid] = max(scored.get(nid, 0.0), sim)
+
+        return sorted(scored.items(), key=lambda x: x[1], reverse=True)
+
+    def _ensure_chunk_vertex(self, chunk: ChunkRecord) -> str:
+        now = datetime.now(UTC).isoformat()
+        self.store.vertices[chunk.chunk_id] = {
+            "node_id": chunk.chunk_id,
+            "entity_type": "Chunk",
+            "source_system": "gdrive" if chunk.source_type.startswith("gdrive") else chunk.source_type,
+            "source_id": chunk.source_id,
+            "source_item_id": chunk.source_item_id,
+            "origin": "mapped",
+            "label": chunk.title,
+            "normalized_key": chunk.chunk_id,
+            "properties": {
+                "source_type": chunk.source_type,
+                "source_uri": chunk.source_uri,
+                "title": chunk.title,
+                "chunk_index": chunk.chunk_index,
+                "structure_path": chunk.structure_path,
+            },
+            "property_provenance": {},
+            "cluster_id": chunk.chunk_id,
+            "mapping_id": None,
+            "mapping_version": None,
+            "extraction_version": None,
+            "allowed_principals": list(chunk.allowed_principals),
+            "source_modified_at": chunk.source_modified_at,
+            "updated_at": now,
+        }
+        return chunk.chunk_id
+
+    def _upsert_mentions_edge(
+        self,
+        chunk: ChunkRecord,
+        target_node_id: str,
+        *,
+        mention_id: str,
+        span_start: int,
+        span_end: int,
+        confidence: float,
+        link_score: float,
+        decision_id: str | None,
+        extraction_version: str,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        edge_id = derive_edge_id("MENTIONS", chunk.chunk_id, target_node_id, discriminator=f"{span_start}:{span_end}")
+        target_v = self.store.vertices.get(target_node_id, {})
+        self.store.edges[edge_id] = {
+            "edge_id": edge_id,
+            "edge_type": "MENTIONS",
+            "from_node_id": chunk.chunk_id,
+            "to_node_id": target_node_id,
+            "origin": "extracted",
+            "properties": {
+                "mention_id": mention_id,
+                "span_start": span_start,
+                "span_end": span_end,
+                "confidence": confidence,
+                "link_score": link_score,
+                "target_origin": target_v.get("origin", "mapped"),
+                "source_type": chunk.source_type,
+                "source_uri": chunk.source_uri,
+            },
+            "confidence": confidence,
+            "source_id": chunk.source_id,
+            "source_item_id": chunk.source_item_id,
+            "mapping_id": None,
+            "mapping_version": None,
+            "extraction_version": extraction_version,
+            "decision_id": decision_id,
+            "allowed_principals": list(chunk.allowed_principals),
+            "updated_at": now,
+        }
+
+    def link_chunk_extraction(
+        self,
+        chunk: ChunkRecord,
+        payload: ExtractionPayload,
+        extraction_version: str,
+    ) -> MentionLinkOutcome:
+        """Link extracted mentions + dictionary hits to graph vertices and persist MENTIONS & extracted edges."""
+        outcome = MentionLinkOutcome()
+        self._ensure_chunk_vertex(chunk)
+        now = datetime.now(UTC).isoformat()
+
+        # Merge dictionary hits with LLM mentions (dedup by surface_text + entity_type)
+        all_mentions = list(payload.mentions)
+        seen_surfaces = {(m.entity_type, m.surface_text.strip().lower()) for m in all_mentions}
+        for hit in self.dictionary.match_text(chunk.text):
+            key = (hit.entity_type, hit.surface_text.strip().lower())
+            if key not in seen_surfaces:
+                seen_surfaces.add(key)
+                all_mentions.append(
+                    ExtractedMention(
+                        entity_type=hit.entity_type,
+                        surface_text=hit.surface_text,
+                        span_start=hit.span_start,
+                        span_end=hit.span_end,
+                        confidence=0.95,
+                    )
+                )
+
+        surface_to_node: dict[str, str] = {}
+
+        for mention in all_mentions:
+            # Check if a human decision already exists for this chunk + surface_text
+            existing_human = next(
+                (
+                    m
+                    for m in self.store.mentions.values()
+                    if m["chunk_id"] == chunk.chunk_id
+                    and m["surface_text"].strip().lower() == mention.surface_text.strip().lower()
+                    and m.get("decision_id")
+                    and str(self.store.decisions.get(m["decision_id"], {}).get("decided_by", "")).startswith("human:")
+                ),
+                None,
+            )
+            if existing_human is not None:
+                if existing_human["link_status"] == "linked" and existing_human.get("linked_node_id"):
+                    nid = existing_human["linked_node_id"]
+                    surface_to_node[mention.surface_text.strip().lower()] = nid
+                    outcome.linked_entity_ids.append(nid)
+                    v = self.store.vertices.get(nid)
+                    if v:
+                        outcome.linked_cluster_ids.append(v["cluster_id"])
+                        outcome.linked_entity_types.append(v["entity_type"])
+                continue
+
+            mention_id = str(uuid.uuid4())
+            candidates = self._find_candidates(mention)
+
+            low_conf = mention.confidence < self.min_extraction_confidence
+            ambiguous = (
+                len(candidates) >= 2
+                and candidates[0][1] >= self.review_threshold
+                and (candidates[0][1] - candidates[1][1]) < self.ambiguity_margin
+            )
+            in_review_band = (
+                len(candidates) >= 1
+                and self.review_threshold <= candidates[0][1] < self.link_threshold
+            )
+
+            if low_conf or ambiguous or in_review_band:
+                # Route to review queue (FR-023, SC-004); excluded from default traversals
+                self.store.mentions[mention_id] = {
+                    "mention_id": mention_id,
+                    "chunk_id": chunk.chunk_id,
+                    "source_item_id": chunk.source_item_id,
+                    "entity_type": mention.entity_type,
+                    "surface_text": mention.surface_text,
+                    "span_start": mention.span_start,
+                    "span_end": mention.span_end,
+                    "extracted_attributes": dict(mention.attributes),
+                    "extraction_confidence": mention.confidence,
+                    "linked_node_id": None,
+                    "link_score": candidates[0][1] if candidates else 0.0,
+                    "link_status": "review",
+                    "decision_id": None,
+                    "extraction_version": extraction_version,
+                    "created_at": now,
+                }
+                self.ledger.enqueue_review(
+                    kind="mention",
+                    mention_id=mention_id,
+                    candidates=[{"node_id": nid, "score": round(sc, 4)} for nid, sc in candidates[:5]],
+                )
+                outcome.mentions_queued += 1
+                continue
+
+            if candidates and candidates[0][1] >= self.link_threshold:
+                target_id, score = candidates[0]
+                self.store.mentions[mention_id] = {
+                    "mention_id": mention_id,
+                    "chunk_id": chunk.chunk_id,
+                    "source_item_id": chunk.source_item_id,
+                    "entity_type": mention.entity_type,
+                    "surface_text": mention.surface_text,
+                    "span_start": mention.span_start,
+                    "span_end": mention.span_end,
+                    "extracted_attributes": dict(mention.attributes),
+                    "extraction_confidence": mention.confidence,
+                    "linked_node_id": target_id,
+                    "link_score": round(score, 4),
+                    "link_status": "linked",
+                    "decision_id": None,
+                    "extraction_version": extraction_version,
+                    "created_at": now,
+                }
+                self._upsert_mentions_edge(
+                    chunk,
+                    target_id,
+                    mention_id=mention_id,
+                    span_start=mention.span_start,
+                    span_end=mention.span_end,
+                    confidence=mention.confidence,
+                    link_score=score,
+                    decision_id=None,
+                    extraction_version=extraction_version,
+                )
+                # Merge extracted attributes onto target vertex with chunk-scoped ACL provenance (FR-046)
+                target_v = self.store.vertices[target_id]
+                for attr_k, attr_v in mention.attributes.items():
+                    if attr_k not in target_v["properties"]:
+                        target_v["properties"][attr_k] = attr_v
+                    target_v.setdefault("property_provenance", {}).setdefault(attr_k, []).append(
+                        {
+                            "source_item_id": chunk.source_item_id,
+                            "origin": "extracted",
+                            "updated_at": now,
+                            "allowed_principals": list(chunk.allowed_principals),
+                        }
+                    )
+                surface_to_node[mention.surface_text.strip().lower()] = target_id
+                outcome.linked_entity_ids.append(target_id)
+                outcome.linked_cluster_ids.append(target_v["cluster_id"])
+                outcome.linked_entity_types.append(target_v["entity_type"])
+                outcome.mentions_linked += 1
+            else:
+                # Unmatched confident mention -> new unstructured-origin entity (FR-021)
+                new_nid = derive_node_id(mention.entity_type, "extracted", [mention.surface_text])
+                if new_nid not in self.store.vertices:
+                    self.store.vertices[new_nid] = {
+                        "node_id": new_nid,
+                        "entity_type": mention.entity_type,
+                        "source_system": "extracted",
+                        "source_id": chunk.source_id,
+                        "source_item_id": chunk.source_item_id,
+                        "origin": "extracted",
+                        "label": mention.surface_text.strip(),
+                        "normalized_key": mention.surface_text.strip().lower(),
+                        "properties": dict(mention.attributes),
+                        "property_provenance": {
+                            k: [
+                                {
+                                    "source_item_id": chunk.source_item_id,
+                                    "origin": "extracted",
+                                    "updated_at": now,
+                                    "allowed_principals": list(chunk.allowed_principals),
+                                }
+                            ]
+                            for k in mention.attributes
+                        },
+                        "cluster_id": new_nid,
+                        "mapping_id": None,
+                        "mapping_version": None,
+                        "extraction_version": extraction_version,
+                        "allowed_principals": list(chunk.allowed_principals),
+                        "source_modified_at": chunk.source_modified_at,
+                        "updated_at": now,
+                    }
+                    self.store.identity_clusters[new_nid] = new_nid
+                    self.store.aliases[(new_nid, mention.surface_text.strip().lower())] = {
+                        "node_id": new_nid,
+                        "entity_type": mention.entity_type,
+                        "alias": mention.surface_text.strip(),
+                        "normalized_alias": mention.surface_text.strip().lower(),
+                        "source": "confirmed_mention",
+                    }
+                    outcome.entities_created += 1
+                self.store.mentions[mention_id] = {
+                    "mention_id": mention_id,
+                    "chunk_id": chunk.chunk_id,
+                    "source_item_id": chunk.source_item_id,
+                    "entity_type": mention.entity_type,
+                    "surface_text": mention.surface_text,
+                    "span_start": mention.span_start,
+                    "span_end": mention.span_end,
+                    "extracted_attributes": dict(mention.attributes),
+                    "extraction_confidence": mention.confidence,
+                    "linked_node_id": new_nid,
+                    "link_score": 0.0,
+                    "link_status": "new_entity",
+                    "decision_id": None,
+                    "extraction_version": extraction_version,
+                    "created_at": now,
+                }
+                self._upsert_mentions_edge(
+                    chunk,
+                    new_nid,
+                    mention_id=mention_id,
+                    span_start=mention.span_start,
+                    span_end=mention.span_end,
+                    confidence=mention.confidence,
+                    link_score=0.0,
+                    decision_id=None,
+                    extraction_version=extraction_version,
+                )
+                surface_to_node[mention.surface_text.strip().lower()] = new_nid
+                outcome.linked_entity_ids.append(new_nid)
+                outcome.linked_cluster_ids.append(new_nid)
+                outcome.linked_entity_types.append(mention.entity_type)
+
+        # Persist extracted relationships (origin='extracted', FR-024)
+        for rel in payload.relationships:
+            if rel.confidence < self.min_extraction_confidence:
+                continue
+            from_nid = surface_to_node.get(rel.subject.strip().lower())
+            to_nid = surface_to_node.get(rel.object.strip().lower())
+            if not from_nid or not to_nid or from_nid == to_nid:
+                continue
+            eid = derive_edge_id(rel.predicate, from_nid, to_nid, discriminator=chunk.chunk_id)
+            self.store.edges[eid] = {
+                "edge_id": eid,
+                "edge_type": rel.predicate,
+                "from_node_id": from_nid,
+                "to_node_id": to_nid,
+                "origin": "extracted",
+                "properties": {
+                    "chunk_id": chunk.chunk_id,
+                    "source_uri": chunk.source_uri,
+                    "span_start": rel.span_start,
+                    "span_end": rel.span_end,
+                },
+                "confidence": rel.confidence,
+                "source_id": chunk.source_id,
+                "source_item_id": chunk.source_item_id,
+                "mapping_id": None,
+                "mapping_version": None,
+                "extraction_version": extraction_version,
+                "decision_id": None,
+                "allowed_principals": list(chunk.allowed_principals),
+                "updated_at": now,
+            }
+            outcome.extracted_edges_created += 1
+
+        outcome.linked_entity_ids = sorted(set(outcome.linked_entity_ids))
+        outcome.linked_cluster_ids = sorted(set(outcome.linked_cluster_ids))
+        outcome.linked_entity_types = sorted(set(outcome.linked_entity_types))
+        return outcome
+
+    def cleanup_source_item(self, source_item_id: str) -> None:
+        """Remove Chunk vertices, MENTIONS edges, extracted edges, and unstructured-only vertices for a deleted item."""
+        chunk_ids = [
+            nid
+            for nid, v in self.store.vertices.items()
+            if v["entity_type"] == "Chunk" and v.get("source_item_id") == source_item_id
+        ]
+        for cid in chunk_ids:
+            self.store.vertices.pop(cid, None)
+        for eid in [
+            eid
+            for eid, e in self.store.edges.items()
+            if e.get("source_item_id") == source_item_id and e.get("origin") == "extracted"
+        ]:
+            self.store.edges.pop(eid, None)
+        for mid in [
+            mid for mid, m in self.store.mentions.items() if m.get("source_item_id") == source_item_id
+        ]:
+            self.store.mentions.pop(mid, None)
+        for nid in [
+            nid
+            for nid, v in self.store.vertices.items()
+            if v.get("origin") == "extracted" and v.get("source_item_id") == source_item_id
+        ]:
+            self.store.vertices.pop(nid, None)
+            self.store.identity_clusters.pop(nid, None)

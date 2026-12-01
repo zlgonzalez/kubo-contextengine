@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "kubo-contextengine": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/kubo-contextengine", "kubo-ctx", "serve", "--mcp", "stdio"],
+      "env": {
+        "PG_RO_DSN": "postgresql://context_engine_ro:context_engine_ro@localhost:5432/context_engine",
+        "LANCEDB_URI": "s3://lancedb/context_engine",
+        "S3_ENDPOINT": "http://localhost:9000"
+      }
+    }
+  }
+}
