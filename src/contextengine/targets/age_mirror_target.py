@@ -111,8 +111,9 @@ class AgeMirrorTarget:
                     "alias": alias.strip(),
                     "normalized_alias": norm,
                     "source": "mapping",
+                    "source_id": source_id,
                     "source_item_id": node.source_item_id,
-                    "allowed_principals": sorted(set(node.allowed_principals)),
+                    "allowed_principals": sorted({p.strip().lower() for p in node.allowed_principals if p.strip()}),
                 }
 
         for edge in edges:

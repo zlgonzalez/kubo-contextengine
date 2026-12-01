@@ -59,7 +59,7 @@ class ChunkRecord:
 class LanceDBTarget:
     """Thread-safe idempotent chunk store with hybrid vector + FTS search and mandatory ACL filtering."""
 
-    def __init__(self, uri: str | None = None, table_name: str = "chunks") -> None:
+    def __init__(self, uri: str | None = None, table_name: str = "context_chunks") -> None:
         self.uri = uri
         self.table_name = table_name
         self._lock = threading.RLock()
@@ -84,7 +84,8 @@ class LanceDBTarget:
     def upsert_chunks(self, chunks: list[ChunkRecord]) -> int:
         with self._lock:
             for c in chunks:
-                self._chunks[c.chunk_id] = c
+                norm_acl = sorted({p.strip().lower() for p in c.allowed_principals if p.strip()})
+                self._chunks[c.chunk_id] = replace(c, allowed_principals=norm_acl)
             return len(chunks)
 
     def delete_chunks(self, chunk_ids: Iterable[str]) -> int:
@@ -130,7 +131,7 @@ class LanceDBTarget:
         self, source_item_id: str, allowed_principals: list[str], *, source_id: str | None = None
     ) -> int:
         """Atomically replace ChunkRecords with updated ACL principals scoped by (source_id, source_item_id)."""
-        norm = sorted(set(allowed_principals))
+        norm = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         with self._lock:
             updated = 0
             for cid, c in list(self._chunks.items()):

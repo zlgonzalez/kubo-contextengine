@@ -691,3 +691,45 @@ def test_pass2_mcp_http_auth_set_config_shrink_undo_and_hygiene(monkeypatch: pyt
     )
     assert sent_dup[0]["status"] == 401
 
+    # 8. acl.* functions blocked in validate_readonly_raw_query (SEC-01)
+    for bad_acl in [
+        "SELECT acl.set_request_principals(ARRAY['group:exec']) LIMIT 1",
+        "SELECT acl.resolve_user_principals('admin', NULL) LIMIT 1",
+    ]:
+        with pytest.raises(RawQueryValidationError):
+            validate_readonly_raw_query(bad_acl, max_limit=10)
+
+    # 9. source_id ACL revocation propagates to mapped aliases & mentions, and preserve_human keeps human mentions
+    acl_mgr = AclSyncManager(store)
+    _put_vertex(
+        mirror,
+        node_id="rev-node",
+        label="RevCo",
+        source_system="crm-rev",
+        source_item_id="rev-1",
+        allowed_principals=["USER:Alice@Acme.com"],
+    )
+    assert store.aliases[("rev-node", "revco")]["source_id"] == "crm-rev"
+    assert store.aliases[("rev-node", "revco")]["allowed_principals"] == ["user:alice@acme.com"]
+    acl_mgr.set_item_acl("crm-rev", "rev-1", ["user:only_bob@acme.com"])
+    assert store.aliases[("rev-node", "revco")]["allowed_principals"] == ["user:only_bob@acme.com"]
+
+    # Human mention survives cleanup_chunks(preserve_human=True)
+    store.decisions["hdec-1"] = {
+        "decision_id": "hdec-1",
+        "status": "active",
+        "decided_by": "human:reviewer",
+    }
+    store.mentions["hm-1"] = {
+        "mention_id": "hm-1",
+        "chunk_id": "ch-keep",
+        "source_id": "docs",
+        "source_item_id": "doc-h",
+        "decision_id": "hdec-1",
+        "allowed_principals": ["user:alice@acme.com"],
+    }
+    MentionLinker(store).cleanup_chunks(["ch-keep"], preserve_human=True)
+    assert "hm-1" in store.mentions
+    MentionLinker(store).cleanup_chunks(["ch-keep"], preserve_human=False)
+    assert "hm-1" not in store.mentions
+

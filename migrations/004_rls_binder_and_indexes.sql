@@ -1,7 +1,7 @@
--- Context Engine Migration 004: SECURITY DEFINER RLS binder, GIN-indexable && RLS policies,
+-- Context Engine Migration 004: Write-once SECURITY DEFINER RLS binder, GIN-indexable && RLS policies,
 -- sensitive table lockdown, and hot-path indexes.
 
--- 1. SECURITY DEFINER principal binder for context_engine_ro (fixes SEC-01 / BLAST-01)
+-- 1. Write-once SECURITY DEFINER principal binder for context_engine_ro (fixes SEC-01 / BLAST-01)
 CREATE OR REPLACE FUNCTION acl.set_request_principals(p_principals TEXT[])
 RETURNS VOID
 LANGUAGE plpgsql
@@ -9,6 +9,11 @@ SECURITY DEFINER
 SET search_path = pg_catalog, acl
 AS $$
 BEGIN
+    IF current_setting('contextengine.principals_locked', true) = 'on' THEN
+        RAISE EXCEPTION 'Request principals are already bound for this transaction'
+            USING ERRCODE = '42501';
+    END IF;
+    PERFORM pg_catalog.set_config('contextengine.principals_locked', 'on', true);
     PERFORM pg_catalog.set_config(
         'contextengine.principals_json',
         COALESCE(to_jsonb(p_principals), '[]'::jsonb)::text,
@@ -29,7 +34,10 @@ AS $$
     ) AS elem;
 $$;
 
--- SECURITY DEFINER principal-group lookup so context_engine_ro never needs direct SELECT on acl.principal_group
+-- SECURITY DEFINER principal-group lookup against scalar acl.principal_group.principal (fixes BLAST-01)
+CREATE INDEX IF NOT EXISTS idx_principal_group_lower_user_id
+    ON acl.principal_group (lower(user_id));
+
 CREATE OR REPLACE FUNCTION acl.resolve_user_principals(p_sub TEXT, p_email TEXT DEFAULT NULL)
 RETURNS TEXT[]
 LANGUAGE sql
@@ -37,9 +45,8 @@ STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, acl
 AS $$
-    SELECT COALESCE(array_agg(DISTINCT p), '{}'::text[])
-    FROM acl.principal_group pg,
-         LATERAL unnest(pg.principals) AS p
+    SELECT COALESCE(array_agg(DISTINCT pg.principal), '{}'::text[])
+    FROM acl.principal_group pg
     WHERE lower(pg.user_id) = lower(p_sub)
        OR (p_email IS NOT NULL AND lower(pg.user_id) = lower(p_email));
 $$;

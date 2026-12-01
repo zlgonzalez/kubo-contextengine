@@ -113,7 +113,7 @@ class SyncRunner:
                 table=f"{item.source_item_id}:{tab_name}",
                 snapshot_id=item.modified_at,
                 rows=rows,
-                allowed_principals=item.allowed_principals,
+                allowed_principals=norm_principals,
             )
             self._sync_tabular_batch(source_rec, batch, stats)
 
@@ -127,9 +127,9 @@ class SyncRunner:
             active_chunk_ids.add(chunk_id)
             existing_chunk = self.lancedb.get_chunk(chunk_id)
             if existing_chunk is not None and existing_chunk.text == text:
-                if existing_chunk.allowed_principals != sorted(set(item.allowed_principals)):
+                if existing_chunk.allowed_principals != norm_principals:
                     self.lancedb.update_item_acl(
-                        item.source_item_id, item.allowed_principals, source_id=source_rec["id"]
+                        item.source_item_id, norm_principals, source_id=source_rec["id"]
                     )
                     stats.chunks_written += 1
                 continue
@@ -155,7 +155,7 @@ class SyncRunner:
                 text=text,
                 vector=vec,
                 embedding_model=emb_model,
-                allowed_principals=sorted(set(item.allowed_principals)),
+                allowed_principals=list(norm_principals),
                 source_modified_at=item.modified_at,
             )
 
@@ -165,9 +165,11 @@ class SyncRunner:
         # Commit graph + LanceDB together once all gateway calls succeeded
         chunks_to_upsert: list[ChunkRecord] = []
         with self.store.lock:
-            # Remove prior Chunk vertices / MENTIONS for modified chunks before re-linking (SYS-P3-05)
+            # Remove prior Chunk vertices / non-human MENTIONS for modified chunks before re-linking
             if staged:
-                self.mention_linker.cleanup_chunks([c.chunk_id for c, _, _ in staged])
+                self.mention_linker.cleanup_chunks(
+                    [c.chunk_id for c, _, _ in staged], preserve_human=True
+                )
             for chunk, payload, ext_ver in staged:
                 link_out = self.mention_linker.link_chunk_extraction(chunk, payload, ext_ver)
                 updated_chunk = replace(
@@ -188,7 +190,7 @@ class SyncRunner:
         stale_ids = [c.chunk_id for c in existing_for_item if c.chunk_id not in active_chunk_ids]
         if stale_ids:
             stats.chunks_deleted += self.lancedb.delete_chunks(stale_ids)
-            self.mention_linker.cleanup_chunks(stale_ids)
+            self.mention_linker.cleanup_chunks(stale_ids, preserve_human=False)
 
     def run(self, source_name: str | None = None) -> SyncStats:
         stats = SyncStats()

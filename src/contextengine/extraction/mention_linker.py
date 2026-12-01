@@ -289,6 +289,7 @@ class MentionLinker:
                     target_v.setdefault("property_provenance", {}).setdefault(attr_k, []).append(
                         {
                             "value": attr_v,
+                            "source_id": chunk.source_id,
                             "source_item_id": chunk.source_item_id,
                             "origin": "extracted",
                             "updated_at": now,
@@ -317,13 +318,15 @@ class MentionLinker:
                         "property_provenance": {
                             k: [
                                 {
+                                    "value": v,
+                                    "source_id": chunk.source_id,
                                     "source_item_id": chunk.source_item_id,
                                     "origin": "extracted",
                                     "updated_at": now,
                                     "allowed_principals": list(chunk.allowed_principals),
                                 }
                             ]
-                            for k in mention.attributes
+                            for k, v in mention.attributes.items()
                         },
                         "cluster_id": new_nid,
                         "mapping_id": None,
@@ -340,6 +343,7 @@ class MentionLinker:
                         "alias": mention.surface_text.strip(),
                         "normalized_alias": mention.surface_text.strip().lower(),
                         "source": "confirmed_mention",
+                        "source_id": chunk.source_id,
                         "source_item_id": chunk.source_item_id,
                         "allowed_principals": list(chunk.allowed_principals),
                     }
@@ -347,7 +351,9 @@ class MentionLinker:
                 self.store.mentions[mention_id] = {
                     "mention_id": mention_id,
                     "chunk_id": chunk.chunk_id,
+                    "source_id": chunk.source_id,
                     "source_item_id": chunk.source_item_id,
+                    "allowed_principals": list(chunk.allowed_principals),
                     "entity_type": mention.entity_type,
                     "surface_text": mention.surface_text,
                     "span_start": mention.span_start,
@@ -423,8 +429,8 @@ class MentionLinker:
         outcome.linked_entity_types = sorted(set(outcome.linked_entity_types))
         return outcome
 
-    def cleanup_chunks(self, chunk_ids: list[str]) -> None:
-        """Remove specific Chunk vertices, their MENTIONS/extracted edges, and mention records (SYS-03)."""
+    def cleanup_chunks(self, chunk_ids: list[str], *, preserve_human: bool = True) -> None:
+        """Remove specific Chunk vertices, their MENTIONS/extracted edges, and non-human mention records (SYS-03/BLAST-04)."""
         cid_set = set(chunk_ids)
         if not cid_set:
             return
@@ -438,11 +444,20 @@ class MentionLinker:
                 or e.get("properties", {}).get("chunk_id") in cid_set
             ]:
                 self.store.edges.pop(eid, None)
-            deleted_mids = [
-                mid for mid, m in self.store.mentions.items() if m.get("chunk_id") in cid_set
-            ]
-            for mid in deleted_mids:
+            deleted_mids: list[str] = []
+            for mid, m in list(self.store.mentions.items()):
+                if m.get("chunk_id") not in cid_set:
+                    continue
+                dec = self.store.decisions.get(m.get("decision_id") or "")
+                if (
+                    preserve_human
+                    and dec is not None
+                    and dec.get("status") == "active"
+                    and str(dec.get("decided_by", "")).startswith("human:")
+                ):
+                    continue
                 self.store.mentions.pop(mid, None)
+                deleted_mids.append(mid)
             for r in self.store.review_queue.values():
                 if r.get("mention_id") in deleted_mids and r["status"] == "pending":
                     r["status"] = "invalidated"
@@ -510,6 +525,10 @@ class MentionLinker:
             for key in [
                 k
                 for k, a in self.store.aliases.items()
-                if k[0] in deleted_node_set or a.get("source_item_id") == source_item_id
+                if k[0] in deleted_node_set
+                or (
+                    a.get("source_item_id") == source_item_id
+                    and (source_id is None or a.get("source_id") in {None, source_id})
+                )
             ]:
                 self.store.aliases.pop(key, None)

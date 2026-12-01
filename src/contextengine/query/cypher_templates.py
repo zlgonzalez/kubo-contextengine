@@ -12,9 +12,10 @@ FORBIDDEN_KEYWORDS_RE = re.compile(
     r"\b("
     r"CREATE|MERGE|SET|DELETE|DETACH|REMOVE|DROP|ALTER|INSERT|UPDATE|TRUNCATE|"
     r"GRANT|REVOKE|COPY|CALL|LOAD|DO|EXECUTE|PREPARE|DEALLOCATE|"
-    r"set_config|pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|"
-    r"pg_terminate_backend|pg_cancel_backend|lo_import|lo_export|dblink|dblink_exec|"
-    r"generate_series|ag_catalog|information_schema|pg_catalog"
+    r"set_config|current_setting|set_request_principals|resolve_user_principals|current_principals|acl|"
+    r"pg_sleep|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_stat_activity|"
+    r"pg_terminate_backend|pg_cancel_backend|pg_advisory_lock|pg_advisory_xact_lock|"
+    r"lo_import|lo_export|dblink|dblink_exec|generate_series|ag_catalog|information_schema|pg_catalog"
     r")\b",
     re.IGNORECASE,
 )

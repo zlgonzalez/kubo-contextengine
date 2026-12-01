@@ -94,26 +94,27 @@ def create_http_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        async with AsyncExitStack() as stack:
-            for ctx_factory in lifespan_contexts or []:
-                await stack.enter_async_context(ctx_factory())
-            try:
+        try:
+            async with AsyncExitStack() as stack:
+                for ctx_factory in lifespan_contexts or []:
+                    await stack.enter_async_context(ctx_factory())
                 yield
-            finally:
-                seen_ids: set[int] = set()
-                targets: list[Any] = [*(closeables or []), service.store, service.lancedb]
-                if service.gateway is not None:
-                    targets.append(service.gateway)
-                for res in targets:
-                    if id(res) in seen_ids:
-                        continue
-                    seen_ids.add(id(res))
-                    close_fn = getattr(res, "close", None)
-                    if callable(close_fn):
-                        try:
-                            close_fn()
-                        except Exception:
-                            pass
+        finally:
+            # Close sync resources AFTER AsyncExitStack stops active MCP sessions (SYS-05)
+            seen_ids: set[int] = set()
+            targets: list[Any] = [*(closeables or []), service.store, service.lancedb]
+            if service.gateway is not None:
+                targets.append(service.gateway)
+            for res in targets:
+                if id(res) in seen_ids:
+                    continue
+                seen_ids.add(id(res))
+                close_fn = getattr(res, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     is_dev = service.settings.env.lower() == "dev"
     app = FastAPI(
@@ -148,7 +149,9 @@ def create_http_app(
     @app.get("/metrics")
     async def metrics(authorization: str | None = Header(default=None)) -> Response:
         if service.settings.metrics_auth_required:
-            verifier.verify_bearer_header(authorization)
+            import anyio
+
+            await anyio.to_thread.run_sync(verifier.verify_bearer_header, authorization)
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/v1/ontology")

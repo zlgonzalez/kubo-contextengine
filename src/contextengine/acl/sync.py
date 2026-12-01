@@ -21,63 +21,74 @@ class AclSyncManager:
         with self._key_locks_guard:
             lock = self._key_locks.get(key)
             if lock is None:
+                # Prune unlocked entries if map grows large to avoid unbounded memory (SYS-03)
+                if len(self._key_locks) > 4096:
+                    idle = [k for k, lk in self._key_locks.items() if not lk.locked()]
+                    for k in idle[:2048]:
+                        self._key_locks.pop(k, None)
                 lock = threading.Lock()
                 self._key_locks[key] = lock
             return lock
 
     def set_item_acl(self, source_id: str, source_item_id: str, allowed_principals: list[str]) -> bool:
-        """Update acl.item_acl and propagate scoped by (source_id, source_item_id) without out-of-order races."""
+        """Update acl.item_acl and propagate scoped by (source_id, source_item_id) with strict lock order."""
         normalized = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         key = (source_id, source_item_id)
-        with self.store.lock:
-            changed = self.store.item_acls.get(key) != normalized
-            self.store.item_acls[key] = normalized
+        # Strict lock order: key_lock -> store.lock (prevents AB-BA deadlock and out-of-order re-grants)
+        key_lock = self._get_key_lock(key)
+        with key_lock:
+            with self.store.lock:
+                changed = self.store.item_acls.get(key) != normalized
+                self.store.item_acls[key] = normalized
 
-            if changed:
-                affected_nodes: set[str] = set()
-                for v in self.store.vertices.values():
-                    if v.get("source_id") == source_id and v.get("source_item_id") == source_item_id:
-                        v["allowed_principals"] = list(normalized)
-                        affected_nodes.add(v["node_id"])
-                    for prov_list in (v.get("property_provenance") or {}).values():
-                        for entry in prov_list:
-                            if (
-                                entry.get("source_id") == source_id
-                                and entry.get("source_item_id") == source_item_id
-                            ):
-                                entry["allowed_principals"] = list(normalized)
+                if changed:
+                    affected_nodes: set[str] = set()
+                    for v in self.store.vertices.values():
+                        if v.get("source_id") == source_id and v.get("source_item_id") == source_item_id:
+                            v["allowed_principals"] = list(normalized)
+                            affected_nodes.add(v["node_id"])
+                        for prov_list in (v.get("property_provenance") or {}).values():
+                            for entry in prov_list:
+                                if (
+                                    entry.get("source_id") == source_id
+                                    and entry.get("source_item_id") == source_item_id
+                                ):
+                                    entry["allowed_principals"] = list(normalized)
 
-                for e in self.store.edges.values():
-                    if e.get("source_id") == source_id and e.get("source_item_id") == source_item_id:
-                        e["allowed_principals"] = list(normalized)
-
-                for alias_rec in self.store.aliases.values():
-                    if (
-                        alias_rec.get("source_id") == source_id
-                        and alias_rec.get("source_item_id") == source_item_id
-                    ):
-                        alias_rec["allowed_principals"] = list(normalized)
-
-                # Recompute incident SAME_AS & POSSIBLE_SAME_AS edges as strict endpoint intersection
-                if affected_nodes:
                     for e in self.store.edges.values():
-                        if e["edge_type"] in {"SAME_AS", "POSSIBLE_SAME_AS"} and (
-                            e["from_node_id"] in affected_nodes or e["to_node_id"] in affected_nodes
-                        ):
-                            va = self.store.vertices.get(e["from_node_id"])
-                            vb = self.store.vertices.get(e["to_node_id"])
-                            e["allowed_principals"] = sorted(
-                                set((va or {}).get("allowed_principals", []))
-                                & set((vb or {}).get("allowed_principals", []))
-                            )
+                        if e.get("source_id") == source_id and e.get("source_item_id") == source_item_id:
+                            e["allowed_principals"] = list(normalized)
 
-        # Serialize external callback per (source_id, source_item_id) and re-read latest state (SYS-P3-03)
-        if changed and self._on_acl_change is not None:
-            key_lock = self._get_key_lock(key)
-            with key_lock:
-                with self.store.lock:
-                    latest = list(self.store.item_acls.get(key, normalized))
-                self._on_acl_change(source_id, source_item_id, latest)
+                    for alias_rec in self.store.aliases.values():
+                        if (
+                            alias_rec.get("source_id") == source_id
+                            and alias_rec.get("source_item_id") == source_item_id
+                        ):
+                            alias_rec["allowed_principals"] = list(normalized)
+
+                    for m in self.store.mentions.values():
+                        if (
+                            m.get("source_id") == source_id
+                            and m.get("source_item_id") == source_item_id
+                        ):
+                            m["allowed_principals"] = list(normalized)
+
+                    # Recompute incident SAME_AS & POSSIBLE_SAME_AS edges as strict endpoint intersection
+                    if affected_nodes:
+                        for e in self.store.edges.values():
+                            if e["edge_type"] in {"SAME_AS", "POSSIBLE_SAME_AS"} and (
+                                e["from_node_id"] in affected_nodes or e["to_node_id"] in affected_nodes
+                            ):
+                                va = self.store.vertices.get(e["from_node_id"])
+                                vb = self.store.vertices.get(e["to_node_id"])
+                                e["allowed_principals"] = sorted(
+                                    set((va or {}).get("allowed_principals", []))
+                                    & set((vb or {}).get("allowed_principals", []))
+                                )
+
+            # Invoke external callback outside store.lock while still serialized by key_lock
+            if changed and self._on_acl_change is not None:
+                self._on_acl_change(source_id, source_item_id, list(normalized))
         return changed
 
     def set_user_principals(self, user_id: str, principals: list[str]) -> None:

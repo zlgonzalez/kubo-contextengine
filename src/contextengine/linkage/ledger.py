@@ -169,7 +169,9 @@ class LinkageLedger:
                 else (first_cand.get("node_a_id") or item.get("mention_id") or review_id)
             )
             node_b = target_node_id or (
-                prior.get("node_b_id") if prior else first_cand.get("node_b_id")
+                prior.get("node_b_id")
+                if prior
+                else (first_cand.get("node_b_id") or first_cand.get("node_id"))
             )
             if item["kind"] == "pair" and node_b:
                 node_a, node_b = canonical_pair(node_a, node_b)

@@ -152,7 +152,7 @@ class PostgresBackedStore(InMemoryStore):
             }
 
             cur.execute(
-                "SELECT node_id, entity_type, label, normalized_key, source_system, source_item_id, "
+                "SELECT node_id, entity_type, label, normalized_key, source_system, source_id::text, source_item_id, "
                 "origin, mapping_id::text, extraction_version, properties, property_provenance, "
                 "allowed_principals, cluster_id, updated_at::text FROM graph_mirror.vertex"
             )
@@ -165,20 +165,21 @@ class PostgresBackedStore(InMemoryStore):
                     "label": r[2],
                     "normalized_key": r[3],
                     "source_system": r[4],
-                    "source_item_id": r[5],
-                    "origin": r[6],
-                    "mapping_id": r[7],
-                    "extraction_version": r[8],
-                    "properties": r[9] or {},
-                    "property_provenance": r[10] or {},
-                    "allowed_principals": list(r[11] or []),
-                    "cluster_id": r[12] or r[0],
-                    "updated_at": r[13],
+                    "source_id": r[5],
+                    "source_item_id": r[6],
+                    "origin": r[7],
+                    "mapping_id": r[8],
+                    "extraction_version": r[9],
+                    "properties": r[10] or {},
+                    "property_provenance": r[11] or {},
+                    "allowed_principals": list(r[12] or []),
+                    "cluster_id": r[13] or r[0],
+                    "updated_at": r[14],
                 }
-                identity_clusters[r[0]] = r[12] or r[0]
+                identity_clusters[r[0]] = r[13] or r[0]
 
             cur.execute(
-                "SELECT edge_id, edge_type, from_node_id, to_node_id, origin, source_item_id, "
+                "SELECT edge_id, edge_type, from_node_id, to_node_id, origin, source_id::text, source_item_id, "
                 "mapping_id::text, extraction_version, decision_id::text, confidence, properties, "
                 "allowed_principals, updated_at::text FROM graph_mirror.edge"
             )
@@ -189,14 +190,15 @@ class PostgresBackedStore(InMemoryStore):
                     "from_node_id": r[2],
                     "to_node_id": r[3],
                     "origin": r[4],
-                    "source_item_id": r[5],
-                    "mapping_id": r[6],
-                    "extraction_version": r[7],
-                    "decision_id": r[8],
-                    "confidence": r[9],
-                    "properties": r[10] or {},
-                    "allowed_principals": list(r[11] or []),
-                    "updated_at": r[12],
+                    "source_id": r[5],
+                    "source_item_id": r[6],
+                    "mapping_id": r[7],
+                    "extraction_version": r[8],
+                    "decision_id": r[9],
+                    "confidence": r[10],
+                    "properties": r[11] or {},
+                    "allowed_principals": list(r[12] or []),
+                    "updated_at": r[13],
                 }
                 for r in cur.fetchall()
             }
@@ -282,9 +284,9 @@ def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore
         try:
             pg_store.load_from_postgres()
             return pg_store
-        except Exception as exc:
+        except BaseException as exc:
             db.close()
-            if settings.env.lower() != "dev":
+            if not isinstance(exc, Exception) or settings.env.lower() != "dev":
                 raise RuntimeError(
                     f"Failed to initialize PostgreSQL-backed store in {settings.env!r} mode: {exc}"
                 ) from exc
