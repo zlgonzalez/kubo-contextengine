@@ -1,14 +1,17 @@
-"""LanceDB unstructured chunk target with thread-safe hybrid vector + FTS search and ACL pushdown."""
+"""LanceDB unstructured chunk target with real LanceDB persistence, hybrid vector+FTS search, and ACL pushdown."""
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
+
+logger = logging.getLogger("contextengine.targets.lancedb")
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -34,6 +37,10 @@ def _bm25_lite(query: str, text: str) -> float:
     return overlap / len(q_tokens)
 
 
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 @dataclass(frozen=True)
 class ChunkRecord:
     chunk_id: str
@@ -57,19 +64,115 @@ class ChunkRecord:
 
 
 class LanceDBTarget:
-    """Thread-safe idempotent chunk store with hybrid vector + FTS search and mandatory ACL filtering."""
+    """Thread-safe idempotent chunk store backed by real LanceDB when `uri` is provided (or in-memory for tests)."""
 
-    def __init__(self, uri: str | None = None, table_name: str = "context_chunks") -> None:
+    def __init__(
+        self,
+        uri: str | None = None,
+        table_name: str = "context_chunks",
+        *,
+        storage_options: dict[str, str] | None = None,
+    ) -> None:
         self.uri = uri
         self.table_name = table_name
+        self.storage_options = dict(storage_options or {})
         self._lock = threading.RLock()
         self._chunks: dict[str, ChunkRecord] = {}
         self._lancedb_conn: Any = None
+        self._lancedb_table: Any = None
+        if self.uri:
+            self._hydrate_from_lancedb()
+
+    def _ensure_lancedb_conn(self) -> Any:
+        if not self.uri:
+            return None
+        if self._lancedb_conn is None:
+            import lancedb
+
+            kwargs: dict[str, Any] = {}
+            if self.storage_options:
+                kwargs["storage_options"] = self.storage_options
+            self._lancedb_conn = lancedb.connect(self.uri, **kwargs)
+        return self._lancedb_conn
+
+    def _open_existing_table(self) -> Any:
+        conn = self._ensure_lancedb_conn()
+        if conn is None:
+            return None
+        if self._lancedb_table is not None:
+            return self._lancedb_table
+        try:
+            list_fn = getattr(conn, "list_tables", None)
+            if callable(list_fn):
+                res = list_fn()
+                tables = list(getattr(res, "tables", res))
+            else:
+                tables = list(conn.table_names())
+            if self.table_name in tables:
+                self._lancedb_table = conn.open_table(self.table_name)
+                return self._lancedb_table
+        except Exception as exc:
+            logger.debug("LanceDB table lookup skipped: %s", exc)
+        return None
+
+    def _hydrate_from_lancedb(self) -> None:
+        """Load persisted ChunkRecords from LanceDB table on startup if the table exists."""
+        with self._lock:
+            tbl = self._open_existing_table()
+            if tbl is None:
+                return
+            rows = tbl.to_arrow().to_pylist()
+            for row in rows:
+                rec = ChunkRecord(
+                    chunk_id=str(row["chunk_id"]),
+                    source_id=str(row["source_id"]),
+                    source_type=str(row["source_type"]),
+                    source_item_id=str(row["source_item_id"]),
+                    source_uri=str(row["source_uri"]),
+                    title=str(row["title"]),
+                    owner=str(row["owner"]),
+                    structure_path=str(row["structure_path"]),
+                    chunk_index=int(row["chunk_index"]),
+                    text=str(row["text"]),
+                    vector=[float(x) for x in (row.get("vector") or [])],
+                    embedding_model=str(row["embedding_model"]),
+                    linked_entity_ids=list(row.get("linked_entity_ids") or []),
+                    linked_cluster_ids=list(row.get("linked_cluster_ids") or []),
+                    linked_entity_types=list(row.get("linked_entity_types") or []),
+                    allowed_principals=list(row.get("allowed_principals") or []),
+                    source_modified_at=str(row.get("source_modified_at", "")),
+                    ingested_at=str(row.get("ingested_at", "")),
+                )
+                self._chunks[rec.chunk_id] = rec
+
+    def _persist_upsert(self, chunks: list[ChunkRecord]) -> None:
+        if not self.uri or not chunks:
+            return
+        conn = self._ensure_lancedb_conn()
+        rows = [asdict(c) for c in chunks]
+        tbl = self._open_existing_table()
+        if tbl is None:
+            self._lancedb_table = conn.create_table(self.table_name, data=rows)
+            return
+        # Idempotent upsert: delete matching chunk_ids then add updated rows
+        ids_csv = ", ".join(_sql_quote(c.chunk_id) for c in chunks)
+        tbl.delete(f"chunk_id IN ({ids_csv})")
+        tbl.add(rows)
+
+    def _persist_delete_ids(self, chunk_ids: list[str]) -> None:
+        if not self.uri or not chunk_ids:
+            return
+        tbl = self._open_existing_table()
+        if tbl is None:
+            return
+        ids_csv = ", ".join(_sql_quote(cid) for cid in chunk_ids)
+        tbl.delete(f"chunk_id IN ({ids_csv})")
 
     def close(self) -> None:
         with self._lock:
             conn = self._lancedb_conn
             self._lancedb_conn = None
+            self._lancedb_table = None
         if conn is not None:
             close_fn = getattr(conn, "close", None)
             if callable(close_fn):
@@ -83,16 +186,25 @@ class LanceDBTarget:
 
     def upsert_chunks(self, chunks: list[ChunkRecord]) -> int:
         with self._lock:
+            normalized: list[ChunkRecord] = []
             for c in chunks:
                 norm_acl = sorted({p.strip().lower() for p in c.allowed_principals if p.strip()})
-                self._chunks[c.chunk_id] = replace(c, allowed_principals=norm_acl)
-            return len(chunks)
+                rec = replace(c, allowed_principals=norm_acl)
+                normalized.append(rec)
+            self._persist_upsert(normalized)
+            for rec in normalized:
+                self._chunks[rec.chunk_id] = rec
+            return len(normalized)
 
     def delete_chunks(self, chunk_ids: Iterable[str]) -> int:
         """Delete specific chunk IDs without touching unchanged chunks (fixes document shrink wipe)."""
+        id_list = list(chunk_ids)
+        if not id_list:
+            return 0
         with self._lock:
+            self._persist_delete_ids(id_list)
             removed = 0
-            for cid in chunk_ids:
+            for cid in id_list:
                 if self._chunks.pop(cid, None) is not None:
                     removed += 1
             return removed
@@ -105,6 +217,8 @@ class LanceDBTarget:
                 if c.source_item_id == source_item_id
                 and (source_id is None or c.source_id == source_id)
             ]
+            if to_del:
+                self._persist_delete_ids(to_del)
             for cid in to_del:
                 self._chunks.pop(cid, None)
             return len(to_del)
@@ -133,12 +247,15 @@ class LanceDBTarget:
         """Atomically replace ChunkRecords with updated ACL principals scoped by (source_id, source_item_id)."""
         norm = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         with self._lock:
-            updated = 0
-            for cid, c in list(self._chunks.items()):
+            updated_recs: list[ChunkRecord] = []
+            for c in list(self._chunks.values()):
                 if c.source_item_id == source_item_id and (source_id is None or c.source_id == source_id):
-                    self._chunks[cid] = replace(c, allowed_principals=list(norm))
-                    updated += 1
-            return updated
+                    updated_recs.append(replace(c, allowed_principals=list(norm)))
+            if updated_recs:
+                self._persist_upsert(updated_recs)
+                for rec in updated_recs:
+                    self._chunks[rec.chunk_id] = rec
+            return len(updated_recs)
 
     def hybrid_search(
         self,

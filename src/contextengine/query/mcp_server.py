@@ -171,19 +171,13 @@ class ContextEngineMCPServer:
         host: str = "127.0.0.1",
     ) -> Any:
         """Build a live FastMCP / MCPServer instance with all 9 contracted tools registered."""
-        try:
-            from mcp.server.fastmcp import FastMCP as MCPCls  # type: ignore[attr-defined]
-        except ImportError:
-            from mcp.server.mcpserver import MCPServer as MCPCls
+        from mcp.server.fastmcp import FastMCP
 
-        try:
-            mcp = MCPCls(
-                "kubo-contextengine",
-                host=host,
-                streamable_http_path=streamable_http_path,
-            )
-        except TypeError:
-            mcp = MCPCls("kubo-contextengine")
+        mcp: Any = FastMCP(
+            "kubo-contextengine",
+            host=host,
+            streamable_http_path=streamable_http_path,
+        )
 
         @mcp.tool()
         def describe_ontology() -> dict[str, Any]:

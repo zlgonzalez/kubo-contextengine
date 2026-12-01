@@ -45,8 +45,9 @@ class Settings(BaseSettings):
     aws_session_token: SecretStr | None = Field(default=None, alias="AWS_SESSION_TOKEN")
     aws_region: str = Field(default="us-east-1", alias="AWS_REGION")
 
-    # LanceDB (unstructured chunks & vectors)
+    # LanceDB (unstructured chunks & vectors) & CocoIndex incremental state
     lancedb_uri: str = Field(default="s3://lancedb/context_engine", alias="LANCEDB_URI")
+    cocoindex_db_path: str = Field(default=".cocoindex/state.db", alias="COCOINDEX_DB_PATH")
 
     # LiteLLM-backed AI Gateway (OpenAI-compatible)
     ai_gateway_base_url: str = Field(

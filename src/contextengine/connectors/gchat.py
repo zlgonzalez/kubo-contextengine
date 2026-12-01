@@ -66,3 +66,112 @@ def group_chat_messages_into_threads(
             )
         )
     return items
+
+
+class GoogleChatSourceConnector:
+    """Live Google Chat API v1 connector with space allowlist, thread grouping, and member ACLs (FR-032..FR-033)."""
+
+    SCOPES = [
+        "https://www.googleapis.com/auth/chat.messages.readonly",
+        "https://www.googleapis.com/auth/chat.memberships.readonly",
+        "https://www.googleapis.com/auth/chat.spaces.readonly",
+    ]
+
+    def __init__(
+        self,
+        *,
+        source_name: str,
+        space_allowlist: list[str],
+        credentials_path: str | None = None,
+        delegated_user: str | None = None,
+        service: Any = None,
+    ) -> None:
+        self.source_name = source_name
+        self.space_allowlist = [
+            s if s.startswith("spaces/") else f"spaces/{s}" for s in space_allowlist if s.strip()
+        ]
+        self.credentials_path = credentials_path
+        self.delegated_user = delegated_user
+        self._service = service
+
+    def _get_service(self) -> Any:
+        if self._service is not None:
+            return self._service
+        from googleapiclient.discovery import build
+
+        from contextengine.connectors.gdrive import _resolve_google_credentials
+
+        creds = _resolve_google_credentials(
+            self.credentials_path, self.SCOPES, delegated_user=self.delegated_user
+        )
+        self._service = build("chat", "v1", credentials=creds, cache_discovery=False)
+        return self._service
+
+    def _list_space_members(self, svc: Any, space_resource: str) -> list[str]:
+        emails: list[str] = []
+        page_token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"parent": space_resource, "pageSize": 100}
+            if page_token:
+                kwargs["pageToken"] = page_token
+            resp = svc.spaces().members().list(**kwargs).execute()
+            for mem in resp.get("memberships") or []:
+                member = mem.get("member") or {}
+                email = member.get("email") or member.get("name")
+                if email:
+                    emails.append(str(email))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return emails
+
+    def fetch_items(self, watermark: str | None = None) -> tuple[list[UnstructuredItem], str]:
+        """Poll messages incrementally per allowlisted space using createTime watermarks."""
+        svc = self._get_service()
+        all_items: list[UnstructuredItem] = []
+        latest_ts = watermark or ""
+
+        for space_resource in self.space_allowlist:
+            space_id = space_resource.split("/", 1)[1]
+            try:
+                space_meta = svc.spaces().get(name=space_resource).execute()
+                space_name = str(space_meta.get("displayName") or space_id)
+            except Exception:
+                space_name = space_id
+
+            member_emails = self._list_space_members(svc, space_resource)
+            messages: list[dict[str, Any]] = []
+            page_token: str | None = None
+            while True:
+                kwargs: dict[str, Any] = {
+                    "parent": space_resource,
+                    "pageSize": 100,
+                    "orderBy": "createTime asc",
+                }
+                if watermark:
+                    kwargs["filter"] = f'createTime > "{watermark}"'
+                if page_token:
+                    kwargs["pageToken"] = page_token
+                resp = svc.spaces().messages().list(**kwargs).execute()
+                batch = list(resp.get("messages") or [])
+                messages.extend(batch)
+                for m in batch:
+                    ts = str(m.get("createTime", ""))
+                    if ts > latest_ts:
+                        latest_ts = ts
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+
+            if messages:
+                all_items.extend(
+                    group_chat_messages_into_threads(
+                        source_name=self.source_name,
+                        space_id=space_id,
+                        space_name=space_name,
+                        messages=messages,
+                        member_emails=member_emails,
+                    )
+                )
+
+        return all_items, latest_ts or (watermark or "")

@@ -374,6 +374,90 @@ def sync_status(as_json: bool = typer.Option(False, "--json")) -> None:
     _emit(status, as_json)
 
 
+@sync_app.command("run")
+def sync_run(
+    source: str | None = typer.Option(None, "--source", help="Run only this registered source"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """Run incremental CocoIndex flows for one or all registered sources."""
+    from contextengine.connectors.factory import build_source_connector
+    from contextengine.flows.coco_runtime import CocoIndexFlowOrchestrator
+
+    settings = Settings()
+    with ExitStack() as stack:
+        store = create_store(settings, readonly=False)
+        stack.callback(store.close)
+        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        stack.callback(lancedb.close)
+        gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
+        if gateway is not None:
+            stack.callback(gateway.close)
+
+        reg = RegistryStore(store)
+        connectors = {
+            s.name: build_source_connector(s, settings)
+            for s in reg.list_sources()
+            if s.enabled and (source is None or s.name == source)
+        }
+        orch = CocoIndexFlowOrchestrator(
+            store=store,
+            lancedb_target=lancedb,
+            gateway=gateway,
+            sources=connectors,
+            settings=settings,
+            registry=reg,
+        )
+        summaries = orch.run_all(source_name=source)
+        payload = [
+            {
+                "flow": s.flow_name,
+                "source": s.source_name,
+                "vertices_written": s.stats.vertices_written,
+                "edges_written": s.stats.edges_written,
+                "chunks_written": s.stats.chunks_written,
+                "mentions_linked": s.stats.mentions_linked,
+            }
+            for s in summaries
+        ]
+        _emit(payload, as_json)
+
+
+@sync_app.command("watch")
+def sync_watch(
+    source: str | None = typer.Option(None, "--source"),
+    interval: float = typer.Option(30.0, "--interval", help="Polling interval in seconds"),
+) -> None:
+    """Continuously watch and sync sources using CocoIndex incremental flows."""
+    from contextengine.connectors.factory import build_source_connector
+    from contextengine.flows.coco_runtime import CocoIndexFlowOrchestrator
+
+    settings = Settings()
+    with ExitStack() as stack:
+        store = create_store(settings, readonly=False)
+        stack.callback(store.close)
+        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        stack.callback(lancedb.close)
+        gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
+        if gateway is not None:
+            stack.callback(gateway.close)
+
+        reg = RegistryStore(store)
+        connectors = {
+            s.name: build_source_connector(s, settings)
+            for s in reg.list_sources()
+            if s.enabled and (source is None or s.name == source)
+        }
+        orch = CocoIndexFlowOrchestrator(
+            store=store,
+            lancedb_target=lancedb,
+            gateway=gateway,
+            sources=connectors,
+            settings=settings,
+            registry=reg,
+        )
+        orch.watch(source_name=source, interval_seconds=interval)
+
+
 @app.command("serve")
 def serve(
     mcp: str | None = typer.Option(None, "--mcp", help="stdio or http"),
