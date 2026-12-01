@@ -163,10 +163,12 @@ class PostgresDatabase:
                 conn.autocommit = True
                 try:
                     with conn.cursor() as cur:
-                        cur.execute("SET lock_timeout = '60s'")
-                        cur.execute("SET statement_timeout = '0'")
-                        cur.execute("SELECT pg_advisory_lock(728391041)")
+                        locked = False
                         try:
+                            cur.execute("SET lock_timeout = '60s'")
+                            cur.execute("SET statement_timeout = '0'")
+                            cur.execute("SELECT pg_advisory_lock(728391041)")
+                            locked = True
                             for sql_file in no_tx_files:
                                 cur.execute(sql_file.read_text(encoding="utf-8"))
                                 cur.execute(
@@ -176,17 +178,21 @@ class PostgresDatabase:
                                 )
                                 applied.append(sql_file.name)
                         finally:
-                            try:
-                                cur.execute("SELECT pg_advisory_unlock(728391041)")
-                            except Exception:
-                                pass
+                            if locked:
+                                try:
+                                    cur.execute("SELECT pg_advisory_unlock(728391041)")
+                                except Exception:
+                                    pass
                             try:
                                 cur.execute("RESET lock_timeout")
                                 cur.execute("RESET statement_timeout")
                             except Exception:
                                 pass
                 finally:
-                    conn.autocommit = False
+                    try:
+                        conn.autocommit = False
+                    except Exception:
+                        pass
 
         return applied
 

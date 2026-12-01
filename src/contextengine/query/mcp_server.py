@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import MutableMapping
 from contextvars import ContextVar
 from typing import Any
+
+import anyio
 
 from contextengine.acl.auth import AuthError, OIDCVerifier, VerifiedPrincipal
 from contextengine.query.service import QueryError, QueryService
@@ -17,11 +20,13 @@ _REQUEST_PRINCIPAL: ContextVar[VerifiedPrincipal | None] = ContextVar(
 
 
 class MCPAuthMiddleware:
-    """ASGI middleware enforcing verified OIDC Bearer JWTs on every HTTP /mcp request (FR-058, SEC-01)."""
+    """ASGI middleware enforcing verified OIDC Bearer JWTs and per-session owner binding on /mcp (FR-058, SYS-C1)."""
 
     def __init__(self, app: Any, verifier: OIDCVerifier) -> None:
         self.app = app
         self.verifier = verifier
+        self._session_lock = threading.Lock()
+        self._session_owners: dict[str, str] = {}
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
@@ -32,17 +37,19 @@ class MCPAuthMiddleware:
         if scope_type not in {"http", "websocket"}:
             return
 
+        raw_headers = list(scope.get("headers") or [])
         auth_headers = [
-            v.decode("latin-1")
-            for k, v in (scope.get("headers") or [])
-            if k.lower() == b"authorization"
+            v.decode("latin-1") for k, v in raw_headers if k.lower() == b"authorization"
         ]
+        session_headers = [
+            v.decode("latin-1").strip() for k, v in raw_headers if k.lower() == b"mcp-session-id"
+        ]
+        session_id = session_headers[0] if len(session_headers) == 1 and session_headers[0] else None
+
         auth_header = auth_headers[0] if len(auth_headers) == 1 else None
         try:
             if len(auth_headers) != 1:
                 raise AuthError("Missing or duplicate Authorization header")
-            import anyio
-
             principal = await anyio.to_thread.run_sync(
                 self.verifier.verify_bearer_header, auth_header
             )
@@ -50,28 +57,42 @@ class MCPAuthMiddleware:
             if scope_type == "websocket":
                 await send({"type": "websocket.close", "code": 4401})
                 return
-            body = json.dumps(
-                {"error": {"code": "FORBIDDEN", "message": "Invalid or missing Bearer token"}}
-            ).encode("utf-8")
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"www-authenticate", b"Bearer"),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
+            await self._send_json_error(send, 401, "FORBIDDEN", "Invalid or missing Bearer token", www_auth=True)
             return
+
+        # Enforce mcp-session-id owner binding so another user cannot hijack a stateful MCP session (SYS-C1)
+        if session_id is not None:
+            with self._session_lock:
+                owner = self._session_owners.get(session_id)
+                if owner is None:
+                    if len(self._session_owners) > 4096:
+                        self._session_owners.clear()
+                    self._session_owners[session_id] = principal.user_id
+                elif owner != principal.user_id:
+                    await self._send_json_error(
+                        send, 403, "FORBIDDEN", "MCP session belongs to a different principal"
+                    )
+                    return
 
         token = _REQUEST_PRINCIPAL.set(principal)
         try:
             await self.app(scope, receive, send)
         finally:
             _REQUEST_PRINCIPAL.reset(token)
+
+    @staticmethod
+    async def _send_json_error(
+        send: Any, status: int, code: str, message: str, *, www_auth: bool = False
+    ) -> None:
+        body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ]
+        if www_auth:
+            headers.append((b"www-authenticate", b"Bearer"))
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
 
 
 class ContextEngineMCPServer:
@@ -98,7 +119,6 @@ class ContextEngineMCPServer:
         if principal is not None:
             return principal
 
-        # Per-request authenticated principal propagated by MCPAuthMiddleware (HTTP transport)
         req_principal = _REQUEST_PRINCIPAL.get()
         if req_principal is not None:
             return req_principal
@@ -109,7 +129,6 @@ class ContextEngineMCPServer:
             header = bearer_token if bearer_token.lower().startswith("bearer ") else f"Bearer {bearer_token}"
             return self.verifier.verify_bearer_header(header)
 
-        # Ambient env token is ONLY permitted on local stdio transport, never on multi-tenant HTTP
         if self.transport == "stdio":
             env_token = os.environ.get("CONTEXTENGINE_AUTH_TOKEN")
             if env_token:
@@ -129,6 +148,8 @@ class ContextEngineMCPServer:
         principal: VerifiedPrincipal | None = None,
         bearer_token: str | None = None,
     ) -> dict[str, Any]:
+        # Strip any private/internal kwargs from untrusted MCP tool arguments
+        safe_args = {k: v for k, v in arguments.items() if not str(k).startswith("_")}
         try:
             p = self._resolve_principal(principal=principal, bearer_token=bearer_token)
         except AuthError as exc:
@@ -145,24 +166,31 @@ class ContextEngineMCPServer:
             if tool_name == "describe_ontology":
                 return self.service.describe_ontology(principal=p).to_dict()
             if tool_name == "search_context":
-                return self.service.search_context(principal=p, **arguments).to_dict()
+                return self.service.search_context(principal=p, **safe_args).to_dict()
             if tool_name == "find_entities":
-                return self.service.find_entities(principal=p, **arguments).to_dict()
+                return self.service.find_entities(principal=p, **safe_args).to_dict()
             if tool_name == "get_entity":
-                return self.service.get_entity(principal=p, **arguments).to_dict()
+                return self.service.get_entity(principal=p, **safe_args).to_dict()
             if tool_name == "neighbors":
-                return self.service.neighbors(principal=p, **arguments).to_dict()
+                return self.service.neighbors(principal=p, **safe_args).to_dict()
             if tool_name == "find_paths":
-                return self.service.find_paths(principal=p, **arguments).to_dict()
+                return self.service.find_paths(principal=p, **safe_args).to_dict()
             if tool_name == "get_context":
-                return self.service.get_context(principal=p, **arguments).to_dict()
+                return self.service.get_context(principal=p, **safe_args).to_dict()
             if tool_name == "run_graph_query":
-                return self.service.run_graph_query(principal=p, **arguments).to_dict()
+                return self.service.run_graph_query(principal=p, **safe_args).to_dict()
             if tool_name == "explain_provenance":
-                return self.service.explain_provenance(principal=p, **arguments).to_dict()
+                return self.service.explain_provenance(principal=p, **safe_args).to_dict()
             return QueryError("INVALID_QUERY", f"Unknown MCP tool: {tool_name!r}").to_dict()
         except QueryError as exc:
             return exc.to_dict()
+
+    async def _call_tool_async(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Offload synchronous QueryService execution to worker thread so asyncio loop stays responsive (SYS-C3)."""
+        principal = _REQUEST_PRINCIPAL.get()
+        return await anyio.to_thread.run_sync(
+            lambda: self.call_tool(tool_name, arguments, principal=principal)
+        )
 
     def build_fastmcp(
         self,
@@ -170,7 +198,7 @@ class ContextEngineMCPServer:
         streamable_http_path: str = "/",
         host: str = "127.0.0.1",
     ) -> Any:
-        """Build a live FastMCP / MCPServer instance with all 9 contracted tools registered."""
+        """Build a live FastMCP server instance with all 9 contracted async tools registered."""
         from mcp.server.fastmcp import FastMCP
 
         mcp: Any = FastMCP(
@@ -180,12 +208,12 @@ class ContextEngineMCPServer:
         )
 
         @mcp.tool()
-        def describe_ontology() -> dict[str, Any]:
+        async def describe_ontology() -> dict[str, Any]:
             """Discover active entity types, relationship types, SAME_AS/MENTIONS semantics, sources, and freshness."""
-            return self.call_tool("describe_ontology", {})
+            return await self._call_tool_async("describe_ontology", {})
 
         @mcp.tool()
-        def search_context(
+        async def search_context(
             query: str,
             source_types: list[str] | None = None,
             entity_ids: list[str] | None = None,
@@ -198,7 +226,7 @@ class ContextEngineMCPServer:
             cursor: str | None = None,
         ) -> dict[str, Any]:
             """Hybrid semantic + keyword search over unstructured passages with citations."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "search_context",
                 {
                     "query": query,
@@ -215,7 +243,7 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def find_entities(
+        async def find_entities(
             query: str | None = None,
             entity_type: str | None = None,
             key: str | None = None,
@@ -224,7 +252,7 @@ class ContextEngineMCPServer:
             limit: int = 10,
         ) -> dict[str, Any]:
             """Lookup and fuzzy-search entities by type, name, key, filters, or alias."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "find_entities",
                 {
                     "query": query,
@@ -237,19 +265,19 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def get_entity(
+        async def get_entity(
             entity_id: str,
             view: str = "resolved",
             mentions_limit: int = 10,
         ) -> dict[str, Any]:
             """Retrieve entity attributes (mapped vs extracted), cluster members, relationship counts, and MENTIONS."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "get_entity",
                 {"entity_id": entity_id, "view": view, "mentions_limit": mentions_limit},
             )
 
         @mcp.tool()
-        def neighbors(
+        async def neighbors(
             entity_id: str,
             relationship_types: list[str] | None = None,
             direction: str = "both",
@@ -259,7 +287,7 @@ class ContextEngineMCPServer:
             limit: int = 25,
         ) -> dict[str, Any]:
             """Bounded multi-hop graph traversal from an entity (hard cap 4 hops)."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "neighbors",
                 {
                     "entity_id": entity_id,
@@ -273,7 +301,7 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def find_paths(
+        async def find_paths(
             from_entity_id: str,
             to_entity_id: str,
             relationship_types: list[str] | None = None,
@@ -283,7 +311,7 @@ class ContextEngineMCPServer:
             limit: int = 5,
         ) -> dict[str, Any]:
             """Find shortest path(s) between two entities."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "find_paths",
                 {
                     "from_entity_id": from_entity_id,
@@ -297,7 +325,7 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def get_context(
+        async def get_context(
             question: str,
             seed_entity_ids: list[str] | None = None,
             view: str = "resolved",
@@ -305,7 +333,7 @@ class ContextEngineMCPServer:
             token_budget: int = 4000,
         ) -> dict[str, Any]:
             """Assemble a ranked, deduplicated GraphRAG context bundle with citations within token_budget."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "get_context",
                 {
                     "question": question,
@@ -317,7 +345,7 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def run_graph_query(
+        async def run_graph_query(
             template: str | None = None,
             params: dict[str, Any] | None = None,
             view: str = "resolved",
@@ -325,7 +353,7 @@ class ContextEngineMCPServer:
             raw_query: str | None = None,
         ) -> dict[str, Any]:
             """Execute a bounded parameterized graph query template (count_by, filter_entities, top_connected, relationship_breakdown)."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "run_graph_query",
                 {
                     "template": template,
@@ -337,9 +365,9 @@ class ContextEngineMCPServer:
             )
 
         @mcp.tool()
-        def explain_provenance(target_id: str, target_kind: str) -> dict[str, Any]:
+        async def explain_provenance(target_id: str, target_kind: str) -> dict[str, Any]:
             """Explain source item, rule/decision, and confidence provenance for any entity, edge, mention, or chunk ID."""
-            return self.call_tool(
+            return await self._call_tool_async(
                 "explain_provenance",
                 {"target_id": target_id, "target_kind": target_kind},
             )

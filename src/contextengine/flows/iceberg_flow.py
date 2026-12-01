@@ -18,8 +18,9 @@ def run_iceberg_coco_flow(
     runner: SyncRunner,
     source_rec: dict[str, Any],
     connector: Any,
+    app_cache: dict[str, tuple[Any, dict[str, Any]]] | None = None,
 ) -> SyncStats:
-    """Execute an incremental CocoIndex App flow for an Iceberg source connector."""
+    """Execute an incremental CocoIndex App flow for an Iceberg source connector (reusing App per source)."""
     stats = SyncStats()
     watermark = dict(source_rec.get("watermark") or {})
     batch = connector.read_incremental(watermark.get("snapshot_id"))
@@ -29,7 +30,6 @@ def run_iceberg_coco_flow(
             source_rec["last_sync_status"] = "ok"
         return stats
 
-    # Deterministic fingerprint of snapshot + rows so CocoIndex memo skips identical re-runs
     batch_fingerprint = hashlib.sha256(
         json.dumps(
             {"table": batch.table, "snapshot_id": batch.snapshot_id, "count": len(batch.rows)},
@@ -37,30 +37,42 @@ def run_iceberg_coco_flow(
         ).encode("utf-8")
     ).hexdigest()
 
-    @cocoindex.fn(memo=True)
-    def project_iceberg_snapshot(table_name: str, snapshot_id: str, fingerprint: str) -> str:
-        _ = (table_name, snapshot_id)
-        runner._sync_tabular_batch(source_rec, batch, stats)
-        return fingerprint
-
-    @cocoindex.fn
-    async def iceberg_flow_main(table_name: str, snapshot_id: str, fingerprint: str) -> None:
-        await cocoindex.mount(
-            cocoindex.component_subpath(table_name),
-            project_iceberg_snapshot,
-            table_name,
-            snapshot_id,
-            fingerprint,
-        )
-
     app_name = f"iceberg_{source_rec['name']}"
-    app = cocoindex.App(
-        cocoindex.AppConfig(name=app_name, environment=env),
-        iceberg_flow_main,
-        batch.table,
-        batch.snapshot_id,
-        batch_fingerprint,
-    )
+    cached = app_cache.get(app_name) if app_cache is not None else None
+    if cached is not None:
+        app, state = cached
+    else:
+        state = {}
+
+        @cocoindex.fn(memo=True)
+        def project_iceberg_snapshot(table_name: str, snapshot_id: str, fingerprint: str) -> str:
+            _ = (table_name, snapshot_id)
+            runner._sync_tabular_batch(source_rec, state["batch"], state["stats"])
+            return fingerprint
+
+        @cocoindex.fn
+        async def iceberg_flow_main() -> None:
+            await cocoindex.mount(
+                cocoindex.component_subpath(state["table"]),
+                project_iceberg_snapshot,
+                state["table"],
+                state["snapshot_id"],
+                state["fingerprint"],
+            )
+
+        app = cocoindex.App(
+            cocoindex.AppConfig(name=app_name, environment=env),
+            iceberg_flow_main,
+        )
+        if app_cache is not None:
+            app_cache[app_name] = (app, state)
+
+    state["batch"] = batch
+    state["stats"] = stats
+    state["table"] = batch.table
+    state["snapshot_id"] = batch.snapshot_id
+    state["fingerprint"] = batch_fingerprint
+
     try:
         app.update_blocking()
         with runner.store.lock:

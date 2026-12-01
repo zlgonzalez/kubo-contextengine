@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import threading
+import weakref
 from typing import Any
 
 from contextengine.db.backend import InMemoryStore
+
+
+class _WeakLock:
+    """Weakly-referencable lock wrapper so idle per-key locks are GC'd safely without eviction races (SYS-H4)."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
 
 
 class AclSyncManager:
@@ -15,28 +25,25 @@ class AclSyncManager:
         self.store = store
         self._on_acl_change = on_acl_change
         self._key_locks_guard = threading.Lock()
-        self._key_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._key_locks: weakref.WeakValueDictionary[tuple[str, str], _WeakLock] = (
+            weakref.WeakValueDictionary()
+        )
 
-    def _get_key_lock(self, key: tuple[str, str]) -> threading.Lock:
+    def _get_key_lock(self, key: tuple[str, str]) -> _WeakLock:
         with self._key_locks_guard:
-            lock = self._key_locks.get(key)
-            if lock is None:
-                # Prune unlocked entries if map grows large to avoid unbounded memory (SYS-03)
-                if len(self._key_locks) > 4096:
-                    idle = [k for k, lk in self._key_locks.items() if not lk.locked()]
-                    for k in idle[:2048]:
-                        self._key_locks.pop(k, None)
-                lock = threading.Lock()
-                self._key_locks[key] = lock
-            return lock
+            holder = self._key_locks.get(key)
+            if holder is None:
+                holder = _WeakLock()
+                self._key_locks[key] = holder
+            return holder
 
     def set_item_acl(self, source_id: str, source_item_id: str, allowed_principals: list[str]) -> bool:
         """Update acl.item_acl and propagate scoped by (source_id, source_item_id) with strict lock order."""
         normalized = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
         key = (source_id, source_item_id)
         # Strict lock order: key_lock -> store.lock (prevents AB-BA deadlock and out-of-order re-grants)
-        key_lock = self._get_key_lock(key)
-        with key_lock:
+        key_holder = self._get_key_lock(key)
+        with key_holder.lock:
             with self.store.lock:
                 changed = self.store.item_acls.get(key) != normalized
                 self.store.item_acls[key] = normalized

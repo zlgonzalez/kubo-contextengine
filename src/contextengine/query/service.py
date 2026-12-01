@@ -423,14 +423,28 @@ class QueryService:
         passages = []
         citations = []
         for chunk, score in page:
+            # Compute linked entities strictly from chunk.linked_entity_ids + caller-visible cluster members (SEC-05)
+            visible_linked: list[str] = []
+            visible_types: set[str] = set()
+            with self.store.lock:
+                chunk_eids = list(chunk.linked_entity_ids)
+                v_map = {nid: self.store.vertices.get(nid) for nid in chunk_eids}
+            for nid in chunk_eids:
+                v = v_map.get(nid)
+                if v is None or not self._visible_vertex(v, principals):
+                    continue
+                visible_types.add(v["entity_type"])
+                if view == "resolved":
+                    vis_cluster = self._visible_cluster_members(nid, principals)
+                    visible_linked.append(min(vis_cluster) if vis_cluster else nid)
+                else:
+                    visible_linked.append(nid)
+            visible_linked = sorted(set(visible_linked))
+            if entity_type and entity_type not in visible_types:
+                continue
+
             cit_id = f"cit_p_{chunk.chunk_id}"
             citations.append(self._chunk_citation(chunk, cit_id))
-            raw_linked = chunk.linked_cluster_ids if view == "resolved" else chunk.linked_entity_ids
-            visible_linked = [
-                eid
-                for eid in raw_linked
-                if self._visible_cluster_members(eid, principals)
-            ]
             passages.append(
                 {
                     "chunk_id": chunk.chunk_id,
@@ -1200,19 +1214,24 @@ class QueryService:
                     "decided_at": dec["decided_at"] if dec else e["updated_at"],
                 }
         elif target_kind == "mention":
-            m = self.store.mentions.get(target_id)
+            with self.store.lock:
+                m = self.store.mentions.get(target_id)
+                linked_v = self.store.vertices.get(m["linked_node_id"]) if (m and m.get("linked_node_id")) else None
+                dec = self.store.decisions.get(m["decision_id"]) if (m and isinstance(m.get("decision_id"), str)) else None
             if m is not None:
                 c = self.lancedb.get_chunk(m["chunk_id"])
-                if c is not None and (set(c.allowed_principals) & principals):
-                    dec_id = m.get("decision_id")
-                    dec = self.store.decisions.get(dec_id) if isinstance(dec_id, str) else None
+                target_visible = linked_v is None or self._visible_vertex(linked_v, principals)
+                if c is not None and (set(c.allowed_principals) & principals) and target_visible:
+                    decided_by = dec["decided_by"] if dec else "extraction"
+                    if isinstance(decided_by, str) and decided_by.startswith("human:"):
+                        decided_by = "human"
                     data = {
                         "origin": "extracted",
                         "source_item": m["source_item_id"],
                         "rule_ref": m["extraction_version"],
                         "scores": {"extraction_confidence": m["extraction_confidence"], "link_score": m.get("link_score")},
                         "span": [m["span_start"], m["span_end"]],
-                        "decided_by": dec["decided_by"] if dec else "extraction",
+                        "decided_by": decided_by,
                         "decided_at": dec["decided_at"] if dec else m["created_at"],
                     }
         elif target_kind == "chunk":

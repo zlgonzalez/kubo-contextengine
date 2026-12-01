@@ -279,12 +279,15 @@ class MentionLinker:
                     decision_id=None,
                     extraction_version=extraction_version,
                 )
-                # Merge extracted attributes onto target vertex with chunk-scoped ACL provenance (FR-046)
+                # Merge extracted attributes onto target vertex with chunk-scoped ACL provenance (FR-046, SEC-03)
                 target_v = self.store.vertices.get(target_id)
                 if target_v is None:
                     continue
+                target_acls = set(target_v.get("allowed_principals", []))
+                chunk_acls = set(chunk.allowed_principals)
                 for attr_k, attr_v in mention.attributes.items():
-                    if attr_k not in target_v["properties"]:
+                    # Only promote into top-level properties when chunk ACL is >= target vertex ACL (prevents SEC-03 leak)
+                    if attr_k not in target_v["properties"] and target_acls.issubset(chunk_acls):
                         target_v["properties"][attr_k] = attr_v
                     target_v.setdefault("property_provenance", {}).setdefault(attr_k, []).append(
                         {

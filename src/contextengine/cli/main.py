@@ -387,7 +387,9 @@ def sync_run(
     with ExitStack() as stack:
         store = create_store(settings, readonly=False)
         stack.callback(store.close)
-        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        lancedb = LanceDBTarget(
+            uri=settings.lancedb_uri, storage_options=settings.lancedb_storage_options()
+        )
         stack.callback(lancedb.close)
         gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
         if gateway is not None:
@@ -435,7 +437,9 @@ def sync_watch(
     with ExitStack() as stack:
         store = create_store(settings, readonly=False)
         stack.callback(store.close)
-        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        lancedb = LanceDBTarget(
+            uri=settings.lancedb_uri, storage_options=settings.lancedb_storage_options()
+        )
         stack.callback(lancedb.close)
         gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
         if gateway is not None:
@@ -470,7 +474,9 @@ def serve(
     with ExitStack() as stack:
         store = create_store(settings, readonly=True)
         stack.callback(store.close)
-        lancedb = LanceDBTarget(uri=settings.lancedb_uri)
+        lancedb = LanceDBTarget(
+            uri=settings.lancedb_uri, storage_options=settings.lancedb_storage_options()
+        )
         stack.callback(lancedb.close)
         gateway = AIGatewayClient(settings) if settings.ai_gateway_api_key is not None else None
         if gateway is not None:

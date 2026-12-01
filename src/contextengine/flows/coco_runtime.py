@@ -58,6 +58,7 @@ class CocoIndexFlowOrchestrator:
         db_path = Path(self.settings.cocoindex_db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.env = cocoindex.Environment(cocoindex.Settings(db_path=db_path))
+        self._apps: dict[str, tuple[Any, dict[str, Any]]] = {}
 
     def run_source(self, source_name: str) -> CocoFlowSummary:
         """Execute the source-family-specific CocoIndex incremental flow for a single source."""
@@ -74,6 +75,7 @@ class CocoIndexFlowOrchestrator:
                 runner=self.runner,
                 source_rec=source_rec,
                 connector=connector,
+                app_cache=self._apps,
             )
             return CocoFlowSummary(flow_name="iceberg_flow", source_name=source_name, stats=stats)
         if stype == "gdrive":
@@ -82,6 +84,7 @@ class CocoIndexFlowOrchestrator:
                 runner=self.runner,
                 source_rec=source_rec,
                 connector=connector,
+                app_cache=self._apps,
             )
             return CocoFlowSummary(flow_name="gdrive_flow", source_name=source_name, stats=stats)
         if stype == "gchat":
@@ -90,6 +93,7 @@ class CocoIndexFlowOrchestrator:
                 runner=self.runner,
                 source_rec=source_rec,
                 connector=connector,
+                app_cache=self._apps,
             )
             return CocoFlowSummary(flow_name="gchat_flow", source_name=source_name, stats=stats)
         raise ValueError(f"Unsupported source_type for CocoIndex flow: {stype!r}")

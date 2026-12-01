@@ -31,35 +31,48 @@ def run_gdrive_coco_flow(
     runner: SyncRunner,
     source_rec: dict[str, Any],
     connector: Any,
+    app_cache: dict[str, tuple[Any, dict[str, Any]]] | None = None,
 ) -> SyncStats:
-    """Execute an incremental CocoIndex App flow for a Google Drive source connector."""
+    """Execute an incremental CocoIndex App flow for a Google Drive source connector (reusing App per source)."""
     stats = SyncStats()
     watermark = dict(source_rec.get("watermark") or {})
     items, next_token = connector.fetch_items(watermark.get("page_token"))
     items_by_id = {it.source_item_id: it for it in items}
     fingerprints = {iid: _item_fingerprint(it) for iid, it in items_by_id.items()}
 
-    @cocoindex.fn(memo=True)
-    def process_drive_item(item_id: str, fingerprint: str) -> str:
-        runner._sync_unstructured_item(source_rec, items_by_id[item_id], stats)
-        return fingerprint
-
-    @cocoindex.fn
-    async def gdrive_flow_main(item_fps: dict[str, str]) -> None:
-        for item_id, fp in sorted(item_fps.items()):
-            await cocoindex.mount(
-                cocoindex.component_subpath(item_id),
-                process_drive_item,
-                item_id,
-                fp,
-            )
-
     app_name = f"gdrive_{source_rec['name']}"
-    app = cocoindex.App(
-        cocoindex.AppConfig(name=app_name, environment=env),
-        gdrive_flow_main,
-        fingerprints,
-    )
+    cached = app_cache.get(app_name) if app_cache is not None else None
+    if cached is not None:
+        app, state = cached
+    else:
+        state = {}
+
+        @cocoindex.fn(memo=True)
+        def process_drive_item(item_id: str, fingerprint: str) -> str:
+            runner._sync_unstructured_item(source_rec, state["items_by_id"][item_id], state["stats"])
+            return fingerprint
+
+        @cocoindex.fn
+        async def gdrive_flow_main() -> None:
+            for item_id, fp in sorted(state["fingerprints"].items()):
+                await cocoindex.mount(
+                    cocoindex.component_subpath(item_id),
+                    process_drive_item,
+                    item_id,
+                    fp,
+                )
+
+        app = cocoindex.App(
+            cocoindex.AppConfig(name=app_name, environment=env),
+            gdrive_flow_main,
+        )
+        if app_cache is not None:
+            app_cache[app_name] = (app, state)
+
+    state["items_by_id"] = items_by_id
+    state["fingerprints"] = fingerprints
+    state["stats"] = stats
+
     try:
         app.update_blocking()
         with runner.store.lock:

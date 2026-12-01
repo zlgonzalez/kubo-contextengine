@@ -133,23 +133,60 @@ class PostgresBackedStore(InMemoryStore):
                 for r in cur.fetchall()
             ]
 
-            cur.execute(
-                "SELECT id::text, name, source_type, enabled, last_sync_at::text, last_sync_status "
-                "FROM registry.source"
-            )
-            sources = {
-                r[1]: {
-                    "id": r[0],
-                    "name": r[1],
-                    "source_type": r[2],
-                    "config": {},
-                    "enabled": bool(r[3]),
-                    "last_sync_at": r[4],
-                    "last_sync_status": r[5],
-                    "watermark": {},
+            if self.readonly:
+                cur.execute(
+                    "SELECT id::text, name, source_type, enabled, last_sync_at::text, last_sync_status "
+                    "FROM registry.source"
+                )
+                sources = {
+                    r[1]: {
+                        "id": r[0],
+                        "name": r[1],
+                        "source_type": r[2],
+                        "config": {},
+                        "enabled": bool(r[3]),
+                        "last_sync_at": r[4],
+                        "last_sync_status": r[5],
+                        "watermark": {},
+                    }
+                    for r in cur.fetchall()
                 }
-                for r in cur.fetchall()
-            }
+                mappings: list[dict[str, Any]] = []
+            else:
+                cur.execute(
+                    "SELECT id::text, name, source_type, config, enabled, last_sync_at::text, "
+                    "last_sync_status, watermark FROM registry.source"
+                )
+                sources = {
+                    r[1]: {
+                        "id": r[0],
+                        "name": r[1],
+                        "source_type": r[2],
+                        "config": r[3] or {},
+                        "enabled": bool(r[4]),
+                        "last_sync_at": r[5],
+                        "last_sync_status": r[6],
+                        "watermark": r[7] or {},
+                    }
+                    for r in cur.fetchall()
+                }
+                cur.execute(
+                    "SELECT id::text, name, version, status, source_id::text, spec, "
+                    "created_at::text, created_by FROM registry.mapping"
+                )
+                mappings = [
+                    {
+                        "id": r[0],
+                        "name": r[1],
+                        "version": r[2],
+                        "status": r[3],
+                        "source_id": r[4],
+                        "spec": r[5] or {},
+                        "created_at": r[6],
+                        "created_by": r[7],
+                    }
+                    for r in cur.fetchall()
+                ]
 
             cur.execute(
                 "SELECT node_id, entity_type, label, normalized_key, source_system, source_id::text, source_item_id, "
@@ -227,6 +264,8 @@ class PostgresBackedStore(InMemoryStore):
             self.entity_types = entity_types
             self.relationship_types = relationship_types
             self.sources = sources
+            if not self.readonly:
+                self.mappings = mappings
             self.vertices = vertices
             self.identity_clusters = identity_clusters
             self.edges = edges
@@ -284,11 +323,14 @@ def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore
         try:
             pg_store.load_from_postgres()
             return pg_store
-        except BaseException as exc:
+        except Exception as exc:
             db.close()
-            if not isinstance(exc, Exception) or settings.env.lower() != "dev":
+            if settings.env.lower() != "dev":
                 raise RuntimeError(
                     f"Failed to initialize PostgreSQL-backed store in {settings.env!r} mode: {exc}"
                 ) from exc
             logger.warning("PostgreSQL unavailable in dev mode (%s); falling back to InMemoryStore", exc)
+        except BaseException:
+            db.close()
+            raise
     return InMemoryStore()

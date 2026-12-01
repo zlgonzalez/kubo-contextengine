@@ -154,10 +154,8 @@ class LanceDBTarget:
         if tbl is None:
             self._lancedb_table = conn.create_table(self.table_name, data=rows)
             return
-        # Idempotent upsert: delete matching chunk_ids then add updated rows
-        ids_csv = ", ".join(_sql_quote(c.chunk_id) for c in chunks)
-        tbl.delete(f"chunk_id IN ({ids_csv})")
-        tbl.add(rows)
+        # Atomic LanceDB merge_insert upsert (no delete-before-add window — SYS-H2)
+        tbl.merge_insert("chunk_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
 
     def _persist_delete_ids(self, chunk_ids: list[str]) -> None:
         if not self.uri or not chunk_ids:

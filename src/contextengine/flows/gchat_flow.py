@@ -30,39 +30,53 @@ def run_gchat_coco_flow(
     runner: SyncRunner,
     source_rec: dict[str, Any],
     connector: Any,
+    app_cache: dict[str, tuple[Any, dict[str, Any]]] | None = None,
 ) -> SyncStats:
-    """Execute an incremental CocoIndex App flow for a Google Chat source connector."""
+    """Execute an incremental CocoIndex App flow for a Google Chat source connector (reusing App per source)."""
     stats = SyncStats()
     watermark = dict(source_rec.get("watermark") or {})
-    items, next_ts = connector.fetch_items(watermark.get("last_create_time"))
+    cursor = watermark.get("page_token") or watermark.get("last_create_time")
+    items, next_ts = connector.fetch_items(cursor)
     items_by_id = {it.source_item_id: it for it in items}
     fingerprints = {iid: _thread_fingerprint(it) for iid, it in items_by_id.items()}
 
-    @cocoindex.fn(memo=True)
-    def process_chat_thread(thread_item_id: str, fingerprint: str) -> str:
-        runner._sync_unstructured_item(source_rec, items_by_id[thread_item_id], stats)
-        return fingerprint
-
-    @cocoindex.fn
-    async def gchat_flow_main(thread_fps: dict[str, str]) -> None:
-        for thread_item_id, fp in sorted(thread_fps.items()):
-            await cocoindex.mount(
-                cocoindex.component_subpath(thread_item_id),
-                process_chat_thread,
-                thread_item_id,
-                fp,
-            )
-
     app_name = f"gchat_{source_rec['name']}"
-    app = cocoindex.App(
-        cocoindex.AppConfig(name=app_name, environment=env),
-        gchat_flow_main,
-        fingerprints,
-    )
+    cached = app_cache.get(app_name) if app_cache is not None else None
+    if cached is not None:
+        app, state = cached
+    else:
+        state = {}
+
+        @cocoindex.fn(memo=True)
+        def process_chat_thread(thread_item_id: str, fingerprint: str) -> str:
+            runner._sync_unstructured_item(source_rec, state["items_by_id"][thread_item_id], state["stats"])
+            return fingerprint
+
+        @cocoindex.fn
+        async def gchat_flow_main() -> None:
+            for thread_item_id, fp in sorted(state["fingerprints"].items()):
+                await cocoindex.mount(
+                    cocoindex.component_subpath(thread_item_id),
+                    process_chat_thread,
+                    thread_item_id,
+                    fp,
+                )
+
+        app = cocoindex.App(
+            cocoindex.AppConfig(name=app_name, environment=env),
+            gchat_flow_main,
+        )
+        if app_cache is not None:
+            app_cache[app_name] = (app, state)
+
+    state["items_by_id"] = items_by_id
+    state["fingerprints"] = fingerprints
+    state["stats"] = stats
+
     try:
         app.update_blocking()
         with runner.store.lock:
-            source_rec["watermark"] = {**watermark, "last_create_time": next_ts}
+            source_rec["watermark"] = {**watermark, "page_token": next_ts, "last_create_time": next_ts}
             source_rec["last_sync_at"] = datetime.now(UTC).isoformat()
             source_rec["last_sync_status"] = "ok"
     except Exception:

@@ -105,3 +105,20 @@ class Settings(BaseSettings):
                             "for remote PostgreSQL hosts outside dev"
                         )
         return self
+
+    def lancedb_storage_options(self) -> dict[str, str]:
+        """Build S3/MinIO storage_options when LANCEDB_URI targets s3://."""
+        if not self.lancedb_uri.lower().startswith("s3://"):
+            return {}
+        opts: dict[str, str] = {"aws_region": self.aws_region}
+        if self.s3_endpoint:
+            opts["aws_endpoint"] = self.s3_endpoint
+            if self.s3_endpoint.lower().startswith("http://"):
+                opts["allow_http"] = "true"
+        if self.aws_access_key_id is not None:
+            opts["aws_access_key_id"] = self.aws_access_key_id.get_secret_value()
+        if self.aws_secret_access_key is not None:
+            opts["aws_secret_access_key"] = self.aws_secret_access_key.get_secret_value()
+        if self.aws_session_token is not None:
+            opts["aws_session_token"] = self.aws_session_token.get_secret_value()
+        return opts

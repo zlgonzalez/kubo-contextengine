@@ -94,9 +94,14 @@ BEGIN
             FOR SELECT TO context_engine_ro
             USING (allowed_principals && acl.current_principals());
 
-        -- Revoke cross-tenant unprotected tables from context_engine_ro (SEC-06)
+        -- Revoke cross-tenant unprotected tables & raw AGE schema from context_engine_ro (SEC-02 / SEC-06)
         REVOKE ALL ON TABLE graph_mirror.identity_cluster FROM context_engine_ro;
         REVOKE ALL ON TABLE linkage.decision FROM context_engine_ro;
+        IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'context_graph') THEN
+            REVOKE ALL ON SCHEMA context_graph FROM context_engine_ro;
+            REVOKE ALL ON ALL TABLES IN SCHEMA context_graph FROM context_engine_ro;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA context_graph REVOKE ALL ON TABLES FROM context_engine_ro;
+        END IF;
     END IF;
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'context_engine_rw') THEN

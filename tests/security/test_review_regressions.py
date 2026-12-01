@@ -733,3 +733,65 @@ def test_pass2_mcp_http_auth_set_config_shrink_undo_and_hygiene(monkeypatch: pyt
     MentionLinker(store).cleanup_chunks(["ch-keep"], preserve_human=False)
     assert "hm-1" not in store.mentions
 
+    # 10. MCPAuthMiddleware blocks cross-user mcp-session-id hijacking (SYS-C1)
+    tok_bob = jwt.encode(
+        {
+            "sub": "u-bob",
+            "email": "bob@acme.com",
+            "email_verified": True,
+            "iss": "https://idp.example.com",
+            "aud": "ctx-api",
+            "exp": int(time.time()) + 300,
+        },
+        priv,
+        algorithm="RS256",
+    )
+    sent_s1: list[dict[str, Any]] = []
+    sent_s2: list[dict[str, Any]] = []
+
+    async def _send_s1(msg: dict[str, Any]) -> None:
+        sent_s1.append(msg)
+
+    async def _send_s2(msg: dict[str, Any]) -> None:
+        sent_s2.append(msg)
+
+    asyncio.run(
+        mw(
+            {
+                "type": "http",
+                "headers": [
+                    (b"authorization", f"Bearer {tok}".encode()),
+                    (b"mcp-session-id", b"sess-123"),
+                ],
+            },
+            fake_receive,
+            _send_s1,
+        )
+    )
+    asyncio.run(
+        mw(
+            {
+                "type": "http",
+                "headers": [
+                    (b"authorization", f"Bearer {tok_bob}".encode()),
+                    (b"mcp-session-id", b"sess-123"),
+                ],
+            },
+            fake_receive,
+            _send_s2,
+        )
+    )
+    assert sent_s2[0]["status"] == 403
+
+    # 11. Settings.lancedb_storage_options builds S3/MinIO options cleanly (BLAST-02)
+    s3_settings = Settings(
+        lancedb_uri="s3://lancedb/context_engine",
+        s3_endpoint="http://localhost:9000",
+        aws_access_key_id="minioadmin",
+        aws_secret_access_key="minioadmin",
+    )
+    opts = s3_settings.lancedb_storage_options()
+    assert opts["aws_endpoint"] == "http://localhost:9000"
+    assert opts["allow_http"] == "true"
+    assert opts["aws_access_key_id"] == "minioadmin"
+
