@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from contextengine.config import Settings
 
@@ -78,10 +78,31 @@ class PostgresDatabase:
                 )
             return self._ro_pool
 
+    @staticmethod
+    def _diagnose_pool_timeout(conninfo: str, original_exc: PoolTimeout) -> None:
+        """Surface the underlying PostgreSQL OperationalError instead of an opaque PoolTimeout."""
+        import psycopg
+
+        try:
+            with psycopg.connect(conninfo, connect_timeout=3):
+                pass
+        except Exception as diag_exc:
+            raise ConnectionError(
+                f"PostgreSQL connection failed ({type(diag_exc).__name__}): {diag_exc}"
+            ) from diag_exc
+        raise original_exc
+
     @contextmanager
     def rw_connection(self) -> Iterator[Any]:
         pool = self._ensure_rw_pool()
-        with pool.connection() as conn:
+        try:
+            conn_cm = pool.connection()
+            conn = conn_cm.__enter__()
+        except PoolTimeout as exc:
+            assert self.settings.pg_rw_dsn is not None
+            self._diagnose_pool_timeout(self.settings.pg_rw_dsn.get_secret_value(), exc)
+            raise
+        try:
             try:
                 yield conn
             except BaseException:
@@ -90,6 +111,8 @@ class PostgresDatabase:
                 except Exception:
                     pass
                 raise
+        finally:
+            conn_cm.__exit__(None, None, None)
 
     @contextmanager
     def ro_connection(
@@ -100,7 +123,14 @@ class PostgresDatabase:
     ) -> Iterator[Any]:
         """Yield a strictly read-only connection inside a transaction with optional RLS principal binding."""
         pool = self._ensure_ro_pool()
-        with pool.connection() as conn:
+        try:
+            conn_cm = pool.connection()
+            conn = conn_cm.__enter__()
+        except PoolTimeout as exc:
+            assert self.settings.pg_ro_dsn is not None
+            self._diagnose_pool_timeout(self.settings.pg_ro_dsn.get_secret_value(), exc)
+            raise
+        try:
             try:
                 with conn.transaction():
                     if repeatable_read:
@@ -119,6 +149,8 @@ class PostgresDatabase:
                 except Exception:
                     pass
                 raise
+        finally:
+            conn_cm.__exit__(None, None, None)
 
     def run_migrations(self, migrations_dir: Path | None = None) -> list[str]:
         """Apply ordered SQL migrations idempotently under a PostgreSQL advisory lock."""
