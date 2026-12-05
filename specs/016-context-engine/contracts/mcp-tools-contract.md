@@ -119,7 +119,7 @@ Every tool returns this JSON structure:
 - **Output (`data`)**: `{ paths[{hops, nodes[], edges[]}] }`
 
 ### 7. `get_context`
-- **Purpose**: Assemble a ranked, deduplicated GraphRAG context bundle for a natural-language question within a token budget.
+- **Purpose**: Assemble a ranked, deduplicated GraphRAG context bundle for a natural-language question within a token budget. Seeds graph traversal from caller-provided `seed_entity_ids`, question label/alias matches, and ACL-visible `linked_entity_ids` from retrieved passages (in passage-rank order), then expands up to `max_hops` over domain relationships (excluding `MENTIONS` edges so document chunks do not starve the edge budget).
 - **Input**:
   - `question: str` (required)
   - `seed_entity_ids: list[str] | None`

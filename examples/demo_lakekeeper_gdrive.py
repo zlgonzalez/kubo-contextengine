@@ -384,6 +384,41 @@ def _synthesize_answer(
             }
         )
 
+    id_to_entity = {
+        e["id"]: {"type": e["entity_type"], "label": e["label"]}
+        for e in bundle["data"].get("entities", [])
+        if e["entity_type"] != "Chunk"
+    }
+    relationships_detail = [
+        {
+            "edge_type": r["edge_type"],
+            "from": id_to_entity.get(r["from_id"], {"id": r["from_id"]}),
+            "to": id_to_entity.get(r["to_id"], {"id": r["to_id"]}),
+            "origin": r.get("origin"),
+        }
+        for r in bundle["data"].get("relationships", [])
+        if r.get("edge_type") != "MENTIONS"
+    ]
+    ont_data = svc.describe_ontology(principal=principal).data
+    ontology_summary = {
+        "entity_types": [
+            {"name": et["name"], "key_fields": et.get("key_fields", [])}
+            for et in ont_data.get("entity_types", [])
+        ],
+        "relationship_types": [
+            {
+                "name": rt["name"],
+                "from_types": rt.get("from_types", []),
+                "to_types": rt.get("to_types", []),
+            }
+            for rt in ont_data.get("relationship_types", [])
+        ],
+        "sources": [
+            {"name": s["name"], "source_type": s["source_type"]}
+            for s in ont_data.get("sources", [])
+        ],
+    }
+
     passages_detail = [
         {"citation_id": p["citation_id"], "section": p["structure_path"], "text": p["text"]}
         for p in bundle["data"].get("passages", [])
@@ -392,23 +427,33 @@ def _synthesize_answer(
 
     if isinstance(gateway, AIGatewayClient):
         context_payload = json.dumps(
-            {"entities": entities_detail, "passages": passages_detail}, indent=2
+            {
+                "ontology": ontology_summary,
+                "entities": entities_detail,
+                "relationships": relationships_detail,
+                "passages": passages_detail,
+            },
+            indent=2,
         )
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
                 "content": (
                     "Answer the user's question concisely and directly using the provided "
-                    "Context Engine graph entities (mapped attributes + source_item_id) and "
-                    "LanceDB unstructured passages. "
+                    "Context Engine ontology (entity types, relationship types, sources), "
+                    "graph entities (mapped attributes + source_system + source_item_id), "
+                    "graph relationships, and LanceDB unstructured passages. "
+                    "Use the ontology and relationships (e.g. Customer -[HAS_CONTRACT]-> Contract) "
+                    "to see how entities and backing Iceberg tables connect across hops. "
                     "If the question asks for relational attributes that are NOT present in the "
                     "mapped entity attributes (for example: billing address, payment terms, "
-                    "billing contact email, industry, region, auto-renew, discount cap, payment "
-                    "method, or legal entity), you MUST call the separate Lakehouse SQL MCP tools "
-                    "(list_lakehouse_tables / describe_lakehouse_table / run_lakehouse_sql) using "
-                    "the entity's source_item_id (such as customer_id='c-100' or contract_id='ctr-100') "
-                    "to retrieve the unmapped relational fields from Iceberg, and combine them with "
-                    "the LanceDB passages. "
+                    "billing contact email, industry, region, auto-renew / automatic renewal, "
+                    "discount cap, payment method, or legal entity), you MUST call the separate "
+                    "Lakehouse SQL MCP tools (list_lakehouse_tables / describe_lakehouse_table / "
+                    "run_lakehouse_sql) to discover all relevant tables (joining across related "
+                    "tables such as crm.customers and crm.contracts when needed) using each "
+                    "entity's source_item_id (such as customer_id='c-100' or contract_id='ctr-100') "
+                    "and combine them with the LanceDB passages. "
                     "If all needed facts are already in the provided context, do NOT call SQL tools. "
                     "Cite sources inline using [citation_id], [Iceberg: <Entity>], or [SQL MCP: <table>]. "
                     "Never fabricate values."
@@ -416,7 +461,7 @@ def _synthesize_answer(
             },
             {
                 "role": "user",
-                "content": f"Question: {question}\n\nContext Engine (Graph + LanceDB):\n{context_payload}",
+                "content": f"Question: {question}\n\nContext Engine (Ontology + Graph + LanceDB):\n{context_payload}",
             },
         ]
         tools = sql_mcp.openai_tool_schemas() if sql_mcp is not None else None
@@ -468,25 +513,29 @@ def _synthesize_answer(
             "discount",
             "auto_renew",
             "auto-renew",
+            "auto renew",
+            "automatic renewal",
             "legal",
             "industry",
             "region",
         )
         if any(h in q_low for h in unmapped_hints):
-            cust_ids = [
-                ed["source_item_id"]
-                for ed in entities_detail
-                if ed["type"] == "Customer" and ed.get("source_item_id")
-            ]
+            cust_ids = list(
+                dict.fromkeys(
+                    str(ed["source_item_id"]).replace("'", "''")
+                    for ed in entities_detail
+                    if ed["type"] == "Customer" and ed.get("source_item_id")
+                )
+            )
             if cust_ids:
-                cid = str(cust_ids[0]).replace("'", "''")
+                in_clause = ", ".join(f"'{cid}'" for cid in cust_ids)
                 sql = (
                     "SELECT c.customer_id, c.name, c.billing_address, c.payment_terms, "
                     "c.billing_contact_email, c.industry, c.region, "
                     "k.contract_id, k.auto_renew, k.discount_cap_pct, k.payment_method, k.legal_entity "
                     "FROM crm.customers c "
                     "LEFT JOIN crm.contracts k ON k.customer_id = c.customer_id "
-                    f"WHERE c.customer_id = '{cid}'"
+                    f"WHERE c.customer_id IN ({in_clause})"
                 )
                 res = sql_mcp.call_tool("run_lakehouse_sql", {"sql": sql, "limit": 10})
                 sql_tool_trace.append({"tool": "run_lakehouse_sql", "arguments": {"sql": sql}, "result": res})

@@ -1098,8 +1098,6 @@ class QueryService:
                 if alias_v is not None and self._visible_vertex(alias_v, principals):
                     vis_cluster = self._visible_cluster_members(alias_v["node_id"], principals)
                     seeds.append(min(vis_cluster) if (view == "resolved" and vis_cluster) else alias_v["node_id"])
-        seeds = list(dict.fromkeys(seeds))[:10]
-
         # 2. Hybrid passage search (internal call: does not double-charge rate limit or audit)
         search_env = self.search_context(
             principal=principal, query=question, view=view, limit=15, _internal=True
@@ -1107,14 +1105,22 @@ class QueryService:
         passages = list(search_env.data["passages"])
         citations = list(search_env.citations)
 
-        # 3. Expand seed entities 1-2 hops (including MENTIONS; internal call)
+        # 2b. Harvest ACL-visible linked entities from retrieved passages (in passage-rank order)
+        # so indirect/discovery questions without explicit entity names still seed graph traversal.
+        for p in passages:
+            for eid in p.get("linked_entity_ids") or []:
+                seeds.append(eid)
+        seeds = list(dict.fromkeys(seeds))[:10]
+
+        # 3. Expand seed entities 1-3 hops over domain relationships (excluding MENTIONS so
+        # document chunks do not starve the edge budget or bridge unrelated entities; internal call)
         entities_map: dict[str, dict[str, Any]] = {}
         edges_map: dict[str, dict[str, Any]] = {}
         for sid in seeds:
             nb = self.neighbors(
                 principal=principal,
                 entity_id=sid,
-                include_mentions=True,
+                include_mentions=False,
                 max_hops=min(max_hops, 3),
                 view=view,
                 limit=40,
