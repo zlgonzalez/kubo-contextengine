@@ -12,6 +12,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import os
 import re
 import sys
@@ -287,24 +289,107 @@ def _seed_lakekeeper_iceberg(settings: Settings) -> tuple[str, str]:
     return cust_snap, ctr_snap
 
 
-def _print_correlated_answer(title: str, bundle: dict[str, Any]) -> None:
+def _synthesize_answer(
+    question: str,
+    bundle: dict[str, Any],
+    svc: QueryService,
+    principal: VerifiedPrincipal,
+    gateway: Any,
+) -> str:
+    """Synthesize a concise, cited answer from the GraphRAG bundle (via LLM when available)."""
+    entities_detail: list[dict[str, Any]] = []
+    for e in bundle["data"].get("entities", []):
+        if e["entity_type"] == "Chunk":
+            continue
+        card = svc.get_entity(principal=principal, entity_id=e["id"], view="resolved").data.get("entity")
+        attrs = {k: v["value"] for k, v in (card or {}).get("attributes", {}).items()}
+        entities_detail.append(
+            {"type": e["entity_type"], "label": e["label"], "origin": e["origin"], "attributes": attrs}
+        )
+
+    passages_detail = [
+        {"citation_id": p["citation_id"], "section": p["structure_path"], "text": p["text"]}
+        for p in bundle["data"].get("passages", [])
+    ]
+
+    if isinstance(gateway, AIGatewayClient):
+        context_payload = json.dumps(
+            {"entities": entities_detail, "passages": passages_detail}, indent=2
+        )
+        resp = gateway._post_with_retry(
+            "chat/completions",
+            {
+                "model": gateway.settings.extraction_model,
+                "temperature": 0.0,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Answer the user's question concisely and directly using ONLY the provided "
+                            "Iceberg relational entity attributes and Google Drive passages. "
+                            "Cite sources inline using [citation_id] or [Iceberg: <Entity>]. "
+                            "If the context has no relevant information, say so clearly."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Question: {question}\n\nContext:\n{context_payload}",
+                    },
+                ],
+            },
+        )
+        return str(resp["choices"][0]["message"]["content"]).strip()
+
+    # Concise fallback summary when running without an LLM gateway
+    lines: list[str] = []
+    if entities_detail:
+        lines.append("Relational (Iceberg) facts:")
+        for ed in entities_detail:
+            attr_str = ", ".join(f"{k}={v}" for k, v in ed["attributes"].items()) or "no attributes"
+            lines.append(f"  - {ed['type']} '{ed['label']}': {attr_str}")
+    if passages_detail:
+        lines.append("Unstructured (Google Drive) excerpts:")
+        for p in passages_detail[:3]:
+            lines.append(f"  - [{p['citation_id']}] {p['text'].replace(chr(10), ' ')[:240]}")
+    return "\n".join(lines) if lines else "No matching context found for your permissions."
+
+
+def _print_correlated_answer(
+    title: str,
+    question: str,
+    bundle: dict[str, Any],
+    svc: QueryService,
+    principal: VerifiedPrincipal,
+    gateway: Any,
+    *,
+    verbose: bool = False,
+) -> None:
+    answer = _synthesize_answer(question, bundle, svc, principal, gateway)
     print(f"\n{'=' * 72}\n{title}\n{'=' * 72}")
-    entities = bundle["data"].get("entities", [])
-    passages = bundle["data"].get("passages", [])
-    rels = bundle["data"].get("relationships", [])
-    print(f"Matched Entities ({len(entities)}):")
-    for e in entities:
-        print(f"  - [{e['entity_type']}] {e['label']} (id={e['id']}, origin={e['origin']})")
-    print(f"Graph Relationships ({len(rels)}):")
-    for r in rels:
-        print(f"  - {r['from_id']} -[{r['edge_type']}]-> {r['to_id']} (origin={r['origin']})")
-    print(f"Correlated Unstructured Passages ({len(passages)}):")
-    for p in passages:
-        snippet = p["text"].replace("\n", " ")[:220]
-        print(f"  - [{p['citation_id']}] ({p['structure_path']}) score={p['score']}: {snippet}")
-    print(f"Citations ({len(bundle.get('citations', []))}):")
-    for c in bundle.get("citations", [])[:5]:
-        print(f"  - {c['citation_id']}: {c['title']} ({c['source_system']} | {c['source_uri']})")
+    print(f"\nAnswer:\n{answer}\n")
+
+    # Compact citations list
+    seen_sources: set[str] = set()
+    sources_out: list[str] = []
+    for c in bundle.get("citations", []):
+        key = f"{c['source_system']}: {c['title']} ({c['source_uri']})"
+        if key not in seen_sources:
+            seen_sources.add(key)
+            sources_out.append(key)
+    if sources_out:
+        print("Sources:")
+        for s in sources_out[:5]:
+            print(f"  - {s}")
+
+    if verbose:
+        entities = bundle["data"].get("entities", [])
+        rels = bundle["data"].get("relationships", [])
+        passages = bundle["data"].get("passages", [])
+        print(f"\n[verbose] Entities ({len(entities)}), Relationships ({len(rels)}), Passages ({len(passages)})")
+        for e in entities:
+            print(f"  - [{e['entity_type']}] {e['label']} (id={e['id']}, origin={e['origin']})")
+        for r in rels:
+            print(f"  - {r['from_id']} -[{r['edge_type']}]-> {r['to_id']} (origin={r['origin']})")
 
 
 def main() -> None:
@@ -317,7 +402,14 @@ def main() -> None:
     parser.add_argument("--delegated-user", default="", help="Optional Workspace delegated user email")
     parser.add_argument("--user-email", default="", help="End-user email for ACL principal context")
     parser.add_argument("--no-interactive", action="store_true", help="Skip interactive Q&A loop")
+    parser.add_argument("--verbose", action="store_true", help="Show raw graph nodes/edges and debug logs")
     args = parser.parse_args()
+
+    # Keep demo output focused on answers unless --verbose is requested
+    log_level = logging.INFO if args.verbose else logging.WARNING
+    logging.basicConfig(level=log_level)
+    for noisy in ("httpx", "httpcore", "contextengine", "pyiceberg", "cocoindex"):
+        logging.getLogger(noisy).setLevel(log_level)
 
     # Defaults targeting local kubo-datastack
     pg_rw = os.environ.get(
@@ -515,14 +607,24 @@ def main() -> None:
     )
 
     # Use Case 1: Correlate Iceberg Customer/Contract financials with Google Drive renewal notes
+    uc1_q = (
+        "What is Acme Corp's contract tier, ARR, and seat count, "
+        "and what renewal expansion or SOC2 blockers were noted?"
+    )
     uc1 = svc.get_context(
         principal=principal,
-        question="What is Acme Corp's contract tier, ARR, and seat count, and what renewal expansion or SOC2 blockers were noted?",
+        question=uc1_q,
         view="resolved",
         max_hops=2,
     ).to_dict()
     _print_correlated_answer(
-        "Use Case 1: Correlated Iceberg Financials + Google Drive Renewal Context", uc1
+        "Use Case 1: Correlated Iceberg Financials + Google Drive Renewal Context",
+        uc1_q,
+        uc1,
+        svc,
+        principal,
+        gateway,
+        verbose=args.verbose,
     )
 
     # Use Case 2: Inspect unified Acme Corp entity card (Iceberg attributes + Drive MENTIONS)
@@ -563,7 +665,9 @@ def main() -> None:
             if not q or q.lower() in {"quit", "exit"}:
                 break
             ans = svc.get_context(principal=principal, question=q, view="resolved", max_hops=2).to_dict()
-            _print_correlated_answer(f"Answer for: {q}", ans)
+            _print_correlated_answer(
+                f"Question: {q}", q, ans, svc, principal, gateway, verbose=args.verbose
+            )
 
     gateway.close()
     lancedb.close()
