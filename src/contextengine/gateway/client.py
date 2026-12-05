@@ -140,11 +140,17 @@ class AIGatewayClient:
     ) -> StructuredResult:
         """Call chat completions with JSON output and strictly validate against response_model."""
         model = model_override or self.settings.extraction_model
+        schema_json = json.dumps(response_model.model_json_schema(), separators=(",", ":"))
+        full_system = (
+            f"{system_prompt}\n\n"
+            "You MUST return a single valid JSON object strictly conforming to this JSON Schema "
+            f"(use these exact field names):\n{schema_json}"
+        )
         body = {
             "model": model,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": full_system},
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.0,

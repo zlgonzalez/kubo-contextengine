@@ -338,6 +338,13 @@ def main() -> None:
             else _prompt("Your email (for ACL principal matching)", "alice@example.com")
         )
 
+    # Auto-detect OPENROUTER_API_KEY if AI_GATEWAY_API_KEY is not explicitly set
+    if not os.environ.get("AI_GATEWAY_API_KEY") and os.environ.get("OPENROUTER_API_KEY"):
+        os.environ["AI_GATEWAY_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+        os.environ.setdefault("AI_GATEWAY_BASE_URL", "https://openrouter.ai/api/v1")
+        os.environ.setdefault("EXTRACTION_MODEL", "openai/gpt-4o-mini")
+        os.environ.setdefault("EMBEDDING_MODEL", "openai/text-embedding-3-small")
+
     settings = Settings(
         lancedb_uri="./data/demo_lancedb",
         cocoindex_db_path="./data/demo_cocoindex.db",

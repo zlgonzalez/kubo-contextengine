@@ -58,7 +58,12 @@ class EntityExtractor:
         rel_types = self.registry.list_relationship_types(status="active")
         lines = [
             "Extract entity mentions and relationships strictly conforming to the active ontology.",
-            "Return JSON with keys 'mentions' and 'relationships'.",
+            "Return JSON with top-level keys 'mentions' (list) and 'relationships' (list).",
+            "Each item in 'mentions' MUST have: entity_type (str), surface_text (str), "
+            "span_start (int >= 0), span_end (int >= 0), confidence (float 0..1), attributes (dict).",
+            "Each item in 'relationships' MUST have: subject (str matching a mention surface_text), "
+            "predicate (str matching an active relationship type), object (str matching a mention surface_text), "
+            "confidence (float 0..1), span_start (int >= 0), span_end (int >= 0).",
             "Active Entity Types:",
         ]
         for et in entity_types:
