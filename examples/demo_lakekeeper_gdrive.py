@@ -738,7 +738,7 @@ def main() -> None:
 
     # Step 4: Execute Real CocoIndex v1.3 Incremental Flows
     print(f"\n[4/5] Running CocoIndex v1.3 flows (Iceberg x2 + {gdrive_mode})...")
-    orch = CocoIndexFlowOrchestrator(
+    with CocoIndexFlowOrchestrator(
         store=store,
         lancedb_target=lancedb,
         gateway=gateway,
@@ -749,18 +749,18 @@ def main() -> None:
         },
         settings=settings,
         registry=reg,
-    )
-    for summary in orch.run_all():
-        print(
-            f"  -> [{summary.flow_name}] {summary.source_name}: "
-            f"vertices={summary.stats.vertices_written}, edges={summary.stats.edges_written}, "
-            f"chunks={summary.stats.chunks_written}, mentions_linked={summary.stats.mentions_linked}"
-        )
+    ) as orch:
+        for summary in orch.run_all():
+            print(
+                f"  -> [{summary.flow_name}] {summary.source_name}: "
+                f"vertices={summary.stats.vertices_written}, edges={summary.stats.edges_written}, "
+                f"chunks={summary.stats.chunks_written}, mentions_linked={summary.stats.mentions_linked}"
+            )
 
     # Step 5: Run Correlated Sample Use Cases
     print("\n[5/5] Running Sample Cross-Source Correlation Use Cases...")
     svc = QueryService(store, lancedb, settings=settings, gateway=gateway)
-    sql_mcp = LakehouseSQLMCPServer(LakehouseSQLService(settings))
+    sql_mcp = LakehouseSQLMCPServer(LakehouseSQLService(settings), require_auth=False)
     principal = VerifiedPrincipal(
         user_id=user_email,
         email=user_email,

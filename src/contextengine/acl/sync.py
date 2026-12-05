@@ -109,13 +109,9 @@ class AclSyncManager:
             }
 
     def resolve_user_principals(self, user_id: str, email: str | None = None) -> set[str]:
+        """Return explicit group memberships only; domain:* principals are enforced by OIDCVerifier (SEC-05)."""
         with self.store.lock:
-            res = {"public", f"user:{user_id.lower()}"}
-            if email:
-                res.add(f"user:{email.lower()}")
-                if "@" in email:
-                    res.add(f"domain:{email.split('@', 1)[1].lower()}")
-            res.update(self.store.principal_groups.get(user_id.lower(), set()))
+            res = set(self.store.principal_groups.get(user_id.lower(), set()))
             if email:
                 res.update(self.store.principal_groups.get(email.lower(), set()))
             return res

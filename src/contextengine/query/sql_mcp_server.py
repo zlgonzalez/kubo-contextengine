@@ -39,7 +39,7 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TABLE_REF_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b")
 _FORBIDDEN_SQL_RE = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|"
-    r"VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|RESET|SHOW|EXPLAIN)\b",
+    r"VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|RESET|SHOW|EXPLAIN|RECURSIVE)\b",
     re.IGNORECASE,
 )
 _ALLOWED_SQLITE_ACTIONS = frozenset(
@@ -141,22 +141,27 @@ class LakehouseSQLService:
     ) -> None:
         if self.allowed_tables is not None and full_name not in self.allowed_tables:
             raise SQLQueryError(f"Access denied to table {full_name!r}")
-        if self.table_acls is not None:
-            if principal is None:
-                raise SQLQueryError(f"Authentication required to access table {full_name!r}")
-            allowed = self.table_acls.get(full_name, set())
-            if not (allowed & set(principal.principals)):
-                raise SQLQueryError(f"Access denied to table {full_name!r}")
+        if self.table_acls is None:
+            if self.settings.env.lower() != "dev":
+                raise SQLQueryError(
+                    "Lakehouse SQL table ACLs must be explicitly configured outside dev mode"
+                )
+            return
+        if principal is None:
+            raise SQLQueryError(f"Authentication required to access table {full_name!r}")
+        allowed = self.table_acls.get(full_name, set())
+        if not (allowed & set(principal.principals)):
+            raise SQLQueryError(f"Access denied to table {full_name!r}")
 
     def _table_visible(self, full_name: str, principal: VerifiedPrincipal | None) -> bool:
         if self.allowed_tables is not None and full_name not in self.allowed_tables:
             return False
-        if self.table_acls is not None:
-            if principal is None:
-                return False
-            allowed = self.table_acls.get(full_name, set())
-            return bool(allowed & set(principal.principals))
-        return True
+        if self.table_acls is None:
+            return self.settings.env.lower() == "dev"
+        if principal is None:
+            return False
+        allowed = self.table_acls.get(full_name, set())
+        return bool(allowed & set(principal.principals))
 
     def _audit(
         self,
@@ -239,12 +244,13 @@ class LakehouseSQLService:
             return out
 
         catalog = self._get_catalog()
-        available = set(self.list_tables(principal=principal)["tables"])
-        targets = [t for t in sorted(referenced) if t in available]
         tables: dict[str, pa.Table] = {}
-        for full_name in targets:
+        for full_name in sorted(referenced):
             self._check_table_access(full_name, principal)
-            tables[full_name] = catalog.load_table(full_name).scan().to_arrow()
+            try:
+                tables[full_name] = catalog.load_table(full_name).scan().to_arrow()
+            except Exception as exc:
+                raise SQLQueryError(f"Failed to load Iceberg table {full_name!r}: {exc}") from exc
         return tables
 
     def list_tables(
@@ -410,7 +416,7 @@ class LakehouseSQLMCPServer:
         *,
         verifier: OIDCVerifier | None = None,
         default_principal: VerifiedPrincipal | None = None,
-        require_auth: bool = False,
+        require_auth: bool = True,
     ) -> None:
         self.service = service
         self.verifier = verifier

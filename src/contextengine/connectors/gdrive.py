@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -274,6 +275,9 @@ class GoogleDriveSourceConnector:
             mime_filter = " or ".join(f"mimeType='{m}'" for m in supported_mimes)
             q_parts = [f"({mime_filter})", "trashed=false"]
             if self.folder_ids:
+                for fid in self.folder_ids:
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", fid):
+                        raise ValueError(f"Invalid Google Drive folder_id: {fid!r}")
                 folder_q = " or ".join(f"'{fid}' in parents" for fid in self.folder_ids)
                 q_parts.append(f"({folder_q})")
             query = " and ".join(q_parts)

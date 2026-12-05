@@ -58,8 +58,10 @@ def test_validate_readonly_sql_allows_select_and_with_and_blocks_mutations():
 
 
 def test_lakehouse_sql_mcp_server_list_describe_and_join_unmapped_columns():
-    svc = LakehouseSQLService(table_loader=_sample_tables)
-    mcp_srv = LakehouseSQLMCPServer(svc)
+    from contextengine.config import Settings
+
+    svc = LakehouseSQLService(Settings(CONTEXTENGINE_ENV="dev"), table_loader=_sample_tables)
+    mcp_srv = LakehouseSQLMCPServer(svc, require_auth=False)
 
     listed = mcp_srv.call_tool("list_lakehouse_tables", {"namespace": "crm"})
     assert listed["tables"] == ["crm.contracts", "crm.customers"]
@@ -101,12 +103,18 @@ def test_lakehouse_sql_mcp_server_list_describe_and_join_unmapped_columns():
 
 def test_lakehouse_sql_blocks_column_ddl_injection_and_enforces_acl_and_auth():
     from contextengine.acl.auth import VerifiedPrincipal
+    from contextengine.config import Settings
+
+    # 0. Prod mode with table_acls=None must fail closed
+    svc_prod = LakehouseSQLService(table_loader=_sample_tables)
+    with pytest.raises(SQLQueryError, match="must be explicitly configured outside dev mode"):
+        svc_prod.run_sql_query("SELECT * FROM crm.customers")
 
     # 1. Malicious column name in Arrow schema must be rejected before SQLite DDL
     bad_tables = lambda: {  # noqa: E731
         "crm.evil": pa.table({'id"); DROP TABLE crm.evil; --': [1]})
     }
-    svc_bad = LakehouseSQLService(table_loader=bad_tables)
+    svc_bad = LakehouseSQLService(Settings(CONTEXTENGINE_ENV="dev"), table_loader=bad_tables)
     with pytest.raises(SQLQueryError, match="Unsafe SQL column identifier"):
         svc_bad.run_sql_query("SELECT * FROM crm.evil")
 

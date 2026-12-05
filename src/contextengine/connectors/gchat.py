@@ -149,7 +149,14 @@ class GoogleChatSourceConnector:
                     "orderBy": "createTime asc",
                 }
                 if watermark:
-                    kwargs["filter"] = f'createTime > "{watermark}"'
+                    from datetime import UTC, datetime
+
+                    try:
+                        parsed_ts = datetime.fromisoformat(watermark.replace("Z", "+00:00"))
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid RFC3339 Google Chat watermark: {watermark!r}") from exc
+                    safe_ts = parsed_ts.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    kwargs["filter"] = f'createTime > "{safe_ts}"'
                 if page_token:
                     kwargs["pageToken"] = page_token
                 resp = svc.spaces().messages().list(**kwargs).execute()

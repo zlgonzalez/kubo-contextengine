@@ -117,6 +117,7 @@ class QueryService:
         self.clusters = ClusterManager(store)
         self._rate_lock = threading.Lock()
         self._rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
+        self._audit_lock = threading.Lock()
 
     def invalidate_cache(self) -> None:
         with self._rate_lock:
@@ -131,6 +132,7 @@ class QueryService:
             )
             scoped._rate_lock = self._rate_lock
             scoped._rate_windows = self._rate_windows
+            scoped._audit_lock = self._audit_lock
             scoped.store.audit_logs = self.store.audit_logs
             return scoped
         return self
@@ -316,11 +318,11 @@ class QueryService:
 
     # --- Tool 1: describe_ontology ---
     def describe_ontology(self, *, principal: VerifiedPrincipal) -> QueryEnvelope:
+        self._check_rate_limit(principal)
         scoped = self._scoped(principal)
         if scoped is not self:
             return scoped.describe_ontology(principal=principal)
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         active_et = self.registry.list_entity_types(status="active")
         active_rt = self.registry.list_relationship_types(status="active")
         sources = [
@@ -369,6 +371,7 @@ class QueryService:
         _internal: bool = False,
     ) -> QueryEnvelope:
         if not _internal:
+            self._check_rate_limit(principal)
             scoped = self._scoped(principal)
             if scoped is not self:
                 return scoped.search_context(
@@ -377,13 +380,15 @@ class QueryService:
                     source_types=source_types,
                     entity_type=entity_type,
                     entity_ids=entity_ids,
+                    owner=owner,
+                    time_from=time_from,
+                    time_to=time_to,
                     view=view,
                     limit=limit,
                     cursor=cursor,
+                    _internal=True,
                 )
         t0 = time.monotonic()
-        if not _internal:
-            self._check_rate_limit(principal)
         self._validate_view(view)
         self._validate_entity_type(entity_type)
         capped_limit = min(max(1, limit), 50)
@@ -529,6 +534,7 @@ class QueryService:
         _internal: bool = False,
     ) -> QueryEnvelope:
         if not _internal:
+            self._check_rate_limit(principal)
             scoped = self._scoped(principal)
             if scoped is not self:
                 return scoped.find_entities(
@@ -539,10 +545,9 @@ class QueryService:
                     filters=filters,
                     view=view,
                     limit=limit,
+                    _internal=True,
                 )
         t0 = time.monotonic()
-        if not _internal:
-            self._check_rate_limit(principal)
         self._validate_view(view)
         self._validate_entity_type(entity_type)
         capped_limit = min(max(1, limit), 50)

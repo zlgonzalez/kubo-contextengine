@@ -65,32 +65,38 @@ class MCPAuthMiddleware:
             )
             return
 
-        # Enforce mcp-session-id owner binding without awaiting inside _session_lock (SYS-C1/SEC-03)
+        # Enforce mcp-session-id owner binding without awaiting inside _session_lock (SYS-C1/SEC-04)
+        # Fail closed on unknown client-supplied session IDs; capture server-minted IDs from response headers.
         if session_id is not None:
-            mismatch = False
             with self._session_lock:
                 owner = self._session_owners.get(session_id)
-                if owner is None:
-                    while len(self._session_owners) >= 4096:
-                        self._session_owners.popitem(last=False)
-                    self._session_owners[session_id] = principal.user_id
-                elif owner != principal.user_id:
-                    mismatch = True
-                else:
+                if owner is not None and owner == principal.user_id:
                     self._session_owners.move_to_end(session_id)
-            if mismatch:
+            if owner is None or owner != principal.user_id:
                 await self._reject(
                     scope_type,
                     send,
                     403,
                     "FORBIDDEN",
-                    "MCP session belongs to a different principal",
+                    "Invalid or unauthorized MCP session",
                 )
                 return
 
+        async def _wrapped_send(message: MutableMapping[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                for k, v in message.get("headers") or ():
+                    if k.lower() == b"mcp-session-id":
+                        minted = v.decode("latin-1").strip()
+                        if minted:
+                            with self._session_lock:
+                                while len(self._session_owners) >= 4096:
+                                    self._session_owners.popitem(last=False)
+                                self._session_owners[minted] = principal.user_id
+            await send(message)
+
         token = _REQUEST_PRINCIPAL.set(principal)
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, _wrapped_send)
         finally:
             _REQUEST_PRINCIPAL.reset(token)
 
@@ -238,6 +244,7 @@ class ContextEngineMCPServer:
 
         mcp: Any = FastMCP(
             "kubo-contextengine",
+            stateless_http=self.transport == "http",
             host=host,
             streamable_http_path=streamable_http_path,
         )

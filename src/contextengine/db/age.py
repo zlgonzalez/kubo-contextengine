@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 from typing import Any
 
 VALID_LABEL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
@@ -56,6 +58,25 @@ class AgeGraphClient:
 
     def __init__(self, graph_name: str = "context_graph") -> None:
         self.graph_name = validate_identifier(graph_name, VALID_GRAPH_RE, kind="graph")
+        self._label_lock = threading.Lock()
+        self._ensured_vlabels: set[str] = set()
+        self._ensured_elabels: set[str] = set()
+
+    def cached_vlabels(self) -> set[str]:
+        with self._label_lock:
+            return set(self._ensured_vlabels)
+
+    def cached_elabels(self) -> set[str]:
+        with self._label_lock:
+            return set(self._ensured_elabels)
+
+    @staticmethod
+    def _safe_index_name(graph_name: str, label: str, suffix: str) -> str:
+        raw = f"idx_{graph_name}_{label.lower()}_{suffix}"
+        if len(raw) <= 63:
+            return raw
+        digest = hashlib.sha256(f"{graph_name}:{label}:{suffix}".encode()).hexdigest()[:8]
+        return f"{raw[:54]}_{digest}"
 
     def prepare_session(self, cursor: Any) -> None:
         """Set transaction-local search_path (no pooled-session pollution, no superuser LOAD)."""
@@ -63,6 +84,9 @@ class AgeGraphClient:
 
     def ensure_vlabel(self, cursor: Any, label: str) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="vertex label")
+        with self._label_lock:
+            if safe_label in self._ensured_vlabels:
+                return
         self.prepare_session(cursor)
         cursor.execute(
             """
@@ -81,8 +105,7 @@ class AgeGraphClient:
                 sqlstate = getattr(exc, "sqlstate", None)
                 if sqlstate not in {"42P07", "23505", "42710"} and "already exists" not in str(exc).lower():
                     raise
-        # Create functional B-tree index on node_id property to avoid O(N) scans on MERGE/MATCH (DBA-01)
-        idx_name = f"idx_{self.graph_name}_{safe_label.lower()}_node_id"[:63]
+        idx_name = self._safe_index_name(self.graph_name, safe_label, "node_id")
         try:
             with cursor.connection.transaction():
                 cursor.execute(
@@ -94,9 +117,14 @@ class AgeGraphClient:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
                 raise
+        with self._label_lock:
+            self._ensured_vlabels.add(safe_label)
 
     def ensure_elabel(self, cursor: Any, label: str) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="edge label")
+        with self._label_lock:
+            if safe_label in self._ensured_elabels:
+                return
         self.prepare_session(cursor)
         cursor.execute(
             """
@@ -115,8 +143,7 @@ class AgeGraphClient:
                 sqlstate = getattr(exc, "sqlstate", None)
                 if sqlstate not in {"42P07", "23505", "42710"} and "already exists" not in str(exc).lower():
                     raise
-        # Create functional B-tree index on edge_id property to avoid O(N) scans on MERGE/DELETE (DBA-01)
-        idx_name = f"idx_{self.graph_name}_{safe_label.lower()}_edge_id"[:63]
+        idx_name = self._safe_index_name(self.graph_name, safe_label, "edge_id")
         try:
             with cursor.connection.transaction():
                 cursor.execute(
@@ -128,6 +155,8 @@ class AgeGraphClient:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
                 raise
+        with self._label_lock:
+            self._ensured_elabels.add(safe_label)
 
     def execute_cypher(
         self,

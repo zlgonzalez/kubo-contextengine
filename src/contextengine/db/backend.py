@@ -125,12 +125,32 @@ class PostgresBackedStore(InMemoryStore):
     def load_from_postgres(self, *, principals: list[str] | None = None) -> None:
         """Hydrate registry and graph_mirror state under REPEATABLE READ outside self.lock, then swap atomically."""
         if self.readonly:
-            ctx = self.db.ro_connection(principals=principals, repeatable_read=True)
+            with self.db.ro_connection(principals=principals, repeatable_read=True) as conn, conn.cursor() as cur:
+                entity_types, relationship_types, sources, mappings, vertices, identity_clusters, edges, aliases, mentions = (
+                    self._fetch_all_from_cursor(cur)
+                )
         else:
-            ctx = self.db.rw_connection()
-        with ctx as conn, conn.cursor() as cur:
-            if not self.readonly:
+            with self.db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                entity_types, relationship_types, sources, mappings, vertices, identity_clusters, edges, aliases, mentions = (
+                    self._fetch_all_from_cursor(cur)
+                )
+
+        with self.lock:
+            self.entity_types = entity_types
+            self.relationship_types = relationship_types
+            self.sources = sources
+            if not self.readonly:
+                self.mappings = mappings
+            self.vertices = vertices
+            self.identity_clusters = identity_clusters
+            self.edges = edges
+            self.aliases = aliases
+            self.mentions = mentions
+            self.age_vlabels.update(v["entity_type"] for v in vertices.values())
+            self.age_elabels.update(e["edge_type"] for e in edges.values())
+
+    def _fetch_all_from_cursor(self, cur: Any) -> tuple[Any, ...]:
 
             cur.execute(
                 "SELECT id::text, name, version, status, attributes, key_fields, aliases, "
@@ -333,20 +353,17 @@ class PostgresBackedStore(InMemoryStore):
                 }
                 for r in cur.fetchall()
             }
-
-        with self.lock:
-            self.entity_types = entity_types
-            self.relationship_types = relationship_types
-            self.sources = sources
-            if not self.readonly:
-                self.mappings = mappings
-            self.vertices = vertices
-            self.identity_clusters = identity_clusters
-            self.edges = edges
-            self.aliases = aliases
-            self.mentions = mentions
-            self.age_vlabels.update(v["entity_type"] for v in vertices.values())
-            self.age_elabels.update(e["edge_type"] for e in edges.values())
+            return (
+                entity_types,
+                relationship_types,
+                sources,
+                mappings,
+                vertices,
+                identity_clusters,
+                edges,
+                aliases,
+                mentions,
+            )
 
     def snapshot_for_principals(self, principals: Sequence[str]) -> InMemoryStore:
         """Hydrate an isolated per-request InMemoryStore snapshot under PostgreSQL FORCE RLS (BLAST-01)."""
@@ -416,6 +433,27 @@ class PostgresBackedStore(InMemoryStore):
                 """,
                 (norm, source_id, source_item_id),
             )
+            # Recompute incident SAME_AS / POSSIBLE_SAME_AS edges as strict endpoint intersection (SEC-03)
+            cur.execute(
+                """
+                UPDATE graph_mirror.edge e
+                   SET allowed_principals = ARRAY(
+                           SELECT unnest(vf.allowed_principals)
+                           INTERSECT
+                           SELECT unnest(vt.allowed_principals)
+                       ),
+                       updated_at = NOW()
+                  FROM graph_mirror.vertex vf, graph_mirror.vertex vt
+                 WHERE e.edge_type IN ('SAME_AS', 'POSSIBLE_SAME_AS')
+                   AND vf.node_id = e.from_node_id
+                   AND vt.node_id = e.to_node_id
+                   AND (
+                       (vf.source_id = %s::uuid AND vf.source_item_id = %s)
+                       OR (vt.source_id = %s::uuid AND vt.source_item_id = %s)
+                   )
+                """,
+                (source_id, source_item_id, source_id, source_item_id),
+            )
 
     def persist_graph_batch(
         self,
@@ -443,6 +481,29 @@ class PostgresBackedStore(InMemoryStore):
             or deleted_nodes
         ):
             return
+
+        # 1. Pre-provision unseen AGE labels & functional indexes OUTSIDE the DML transaction (SYS-C3/DBA-02)
+        unseen_v = {
+            validate_identifier(v["entity_type"], VALID_LABEL_RE, kind="vertex label")
+            for v in vertices
+        } - self.age_client.cached_vlabels()
+        unseen_e = {
+            validate_identifier(e["edge_type"], VALID_LABEL_RE, kind="edge label")
+            for e in edges
+        } - self.age_client.cached_elabels()
+        if unseen_v or unseen_e:
+            with self.db.rw_connection() as ddl_conn, ddl_conn.transaction(), ddl_conn.cursor() as ddl_cur:
+                for lbl in sorted(unseen_v):
+                    self.age_client.ensure_vlabel(ddl_cur, lbl)
+                for lbl in sorted(unseen_e):
+                    self.age_client.ensure_elabel(ddl_cur, lbl)
+
+        with self.lock:
+            node_labels: dict[str, str] = {
+                nid: v["entity_type"] for nid, v in self.vertices.items()
+            }
+        for v in vertices:
+            node_labels[v["node_id"]] = v["entity_type"]
 
         with self.db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
             for v in vertices:
@@ -502,7 +563,6 @@ class PostgresBackedStore(InMemoryStore):
                     (v["node_id"], cluster_id),
                 )
                 safe_label = validate_identifier(v["entity_type"], VALID_LABEL_RE, kind="vertex label")
-                self.age_client.ensure_vlabel(cur, safe_label)
                 self.age_client.execute_cypher(
                     cur,
                     f"MERGE (n:{safe_label} {{node_id: $node_id}}) "
@@ -516,7 +576,6 @@ class PostgresBackedStore(InMemoryStore):
                     },
                     return_columns=["n"],
                 )
-                self.age_vlabels.add(safe_label)
 
             for a in aliases:
                 cur.execute(
@@ -542,12 +601,6 @@ class PostgresBackedStore(InMemoryStore):
                         list(a.get("allowed_principals", [])),
                     ),
                 )
-
-            node_labels: dict[str, str] = {
-                nid: v["entity_type"] for nid, v in self.vertices.items()
-            }
-            for v in vertices:
-                node_labels[v["node_id"]] = v["entity_type"]
 
             for e in edges:
                 cur.execute(
@@ -585,7 +638,6 @@ class PostgresBackedStore(InMemoryStore):
                     ),
                 )
                 safe_elabel = validate_identifier(e["edge_type"], VALID_LABEL_RE, kind="edge label")
-                self.age_client.ensure_elabel(cur, safe_elabel)
                 from_label = node_labels.get(e["from_node_id"])
                 to_label = node_labels.get(e["to_node_id"])
                 from_pat = (
@@ -611,7 +663,6 @@ class PostgresBackedStore(InMemoryStore):
                     },
                     return_columns=["r"],
                 )
-                self.age_elabels.add(safe_elabel)
 
             for m in mentions:
                 cur.execute(
@@ -680,6 +731,10 @@ class PostgresBackedStore(InMemoryStore):
                     params={"node_id": nid},
                     return_columns=["v"],
                 )
+
+        with self.lock:
+            self.age_vlabels.update(unseen_v)
+            self.age_elabels.update(unseen_e)
 
     def persist_vertex(self, v: dict[str, Any]) -> None:
         self.persist_graph_batch(vertices=[v])

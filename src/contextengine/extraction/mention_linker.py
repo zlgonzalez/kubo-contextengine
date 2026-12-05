@@ -613,6 +613,25 @@ class MentionLinker:
             for key in deleted_alias_keys:
                 self.store.aliases.pop(key, None)
 
+            # Strip deleted-source provenance and unbacked promoted properties from surviving vertices (SEC-03)
+            for v in self.store.vertices.values():
+                prov_map = v.get("property_provenance")
+                if not prov_map:
+                    continue
+                modified = False
+                for attr_k in list(prov_map.keys()):
+                    entries = prov_map[attr_k]
+                    kept = [e for e in entries if not _matches_item(e)]
+                    if len(kept) != len(entries):
+                        modified = True
+                        if kept:
+                            prov_map[attr_k] = kept
+                        else:
+                            prov_map.pop(attr_k, None)
+                            v.get("properties", {}).pop(attr_k, None)
+                if modified:
+                    updated_neighbor_ids.add(v["node_id"])
+
             all_deleted_nodes = list(dict.fromkeys([*chunk_ids, *deleted_nodes]))
             updated_vertices = [
                 self.store.vertices[nb] for nb in updated_neighbor_ids if nb in self.store.vertices
