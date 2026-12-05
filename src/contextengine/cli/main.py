@@ -519,6 +519,22 @@ def serve(
         raise typer.Exit(code=2)
 
 
+@app.command("serve-sql")
+def serve_sql(
+    mcp: str = typer.Option("stdio", "--mcp", help="MCP transport (stdio)"),
+) -> None:
+    """Start the separate read-only Lakehouse SQL MCP server over Apache Iceberg (Lakekeeper)."""
+    from contextengine.query.sql_mcp_server import LakehouseSQLMCPServer, LakehouseSQLService
+
+    if mcp != "stdio":
+        typer.echo("Only --mcp stdio is supported for serve-sql", err=True)
+        raise typer.Exit(code=2)
+    settings = Settings()
+    service = LakehouseSQLService(settings)
+    server = LakehouseSQLMCPServer(service).build_fastmcp()
+    server.run()
+
+
 @query_app.command("ontology")
 def query_ontology(
     as_user: str = typer.Option("operator@local", "--as"),

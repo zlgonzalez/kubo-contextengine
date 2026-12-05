@@ -46,6 +46,7 @@ from contextengine.gateway.client import (
     deterministic_test_embedding,
 )
 from contextengine.query.service import QueryService
+from contextengine.query.sql_mcp_server import LakehouseSQLMCPServer, LakehouseSQLService
 from contextengine.registry.models import (
     EdgeMappingSpec,
     EntityTypeSpec,
@@ -296,34 +297,63 @@ def _seed_lakekeeper_iceberg(settings: Settings) -> tuple[str, str]:
 
     customers_pa = pa.table(
         {
+            # Mapped into the Context Engine graph:
             "customer_id": ["c-100", "c-200", "c-300"],
             "name": ["Acme Corp", "Globex Inc", "Initech LLC"],
             "short_name": ["Acme", "Globex", "Initech"],
             "tier": ["Enterprise", "Growth", "Enterprise"],
             "arr": [250000, 85000, 410000],
             "renewal_date": ["2027-01-31", "2027-06-30", "2027-03-15"],
+            # Intentionally UNMAPPED columns (only in Iceberg; queried via separate SQL MCP tool):
+            "billing_address": [
+                "500 Market St, San Francisco, CA 94105",
+                "200 Congress Ave, Austin, TX 78701",
+                "10 Bishopsgate, London EC2N 4BQ, UK",
+            ],
+            "payment_terms": ["Net 30", "Net 45", "Net 60"],
+            "billing_contact_email": [
+                "ap@acme.example.com",
+                "finance@globex.example.com",
+                "accounts@initech.example.com",
+            ],
+            "industry": ["FinTech", "E-Commerce", "Cloud Infrastructure"],
+            "region": ["US-West", "US-Central", "EU-West"],
         }
     )
     cust_tbl = catalog.create_table_if_not_exists("crm.customers", schema=customers_pa.schema)
+    with cust_tbl.update_schema() as update:
+        update.union_by_name(customers_pa.schema)
     cust_tbl.overwrite(customers_pa)
 
     contracts_pa = pa.table(
         {
+            # Mapped into the Context Engine graph:
             "contract_id": ["ctr-100", "ctr-200", "ctr-300"],
             "customer_id": ["c-100", "c-200", "c-300"],
             "title": ["Acme Enterprise MSA", "Globex Growth Order", "Initech Global MSA"],
             "seats": [200, 60, 500],
             "sla": ["99.95%", "99.9%", "99.99%"],
             "status": ["active", "active", "at_risk"],
+            # Intentionally UNMAPPED columns (only in Iceberg; queried via separate SQL MCP tool):
+            "auto_renew": [True, True, False],
+            "discount_cap_pct": [15.0, 10.0, 20.0],
+            "payment_method": ["ACH", "Wire", "SEPA"],
+            "legal_entity": [
+                "Acme Corp. (Delaware)",
+                "Globex Holdings Inc.",
+                "Initech Europe Ltd.",
+            ],
         }
     )
     ctr_tbl = catalog.create_table_if_not_exists("crm.contracts", schema=contracts_pa.schema)
+    with ctr_tbl.update_schema() as update:
+        update.union_by_name(contracts_pa.schema)
     ctr_tbl.overwrite(contracts_pa)
 
     cust_snap = str(cust_tbl.current_snapshot().snapshot_id)
     ctr_snap = str(ctr_tbl.current_snapshot().snapshot_id)
-    print(f"  -> crm.customers seeded (snapshot={cust_snap}, rows=3)")
-    print(f"  -> crm.contracts seeded (snapshot={ctr_snap}, rows=3)")
+    print(f"  -> crm.customers seeded (snapshot={cust_snap}, rows=3, cols={len(customers_pa.schema)} [3 props mapped, 5 unmapped])")
+    print(f"  -> crm.contracts seeded (snapshot={ctr_snap}, rows=3, cols={len(contracts_pa.schema)} [3 props mapped, 4 unmapped])")
     return cust_snap, ctr_snap
 
 
@@ -333,63 +363,145 @@ def _synthesize_answer(
     svc: QueryService,
     principal: VerifiedPrincipal,
     gateway: Any,
-) -> str:
-    """Synthesize a concise, cited answer from the GraphRAG bundle (via LLM when available)."""
+    sql_mcp: LakehouseSQLMCPServer | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Synthesize a concise, cited answer from GraphRAG (graph + LanceDB) and optional separate SQL MCP tools."""
     entities_detail: list[dict[str, Any]] = []
     for e in bundle["data"].get("entities", []):
         if e["entity_type"] == "Chunk":
             continue
         card = svc.get_entity(principal=principal, entity_id=e["id"], view="resolved").data.get("entity")
+        prov = svc.explain_provenance(principal=principal, target_id=e["id"], target_kind="entity").data
         attrs = {k: v["value"] for k, v in (card or {}).get("attributes", {}).items()}
         entities_detail.append(
-            {"type": e["entity_type"], "label": e["label"], "origin": e["origin"], "attributes": attrs}
+            {
+                "type": e["entity_type"],
+                "label": e["label"],
+                "origin": e["origin"],
+                "source_system": prov.get("source_system"),
+                "source_item_id": prov.get("source_item_id"),
+                "attributes": attrs,
+            }
         )
 
     passages_detail = [
         {"citation_id": p["citation_id"], "section": p["structure_path"], "text": p["text"]}
         for p in bundle["data"].get("passages", [])
     ]
+    sql_tool_trace: list[dict[str, Any]] = []
 
     if isinstance(gateway, AIGatewayClient):
         context_payload = json.dumps(
             {"entities": entities_detail, "passages": passages_detail}, indent=2
         )
-        resp = gateway._post_with_retry(
-            "chat/completions",
+        messages: list[dict[str, Any]] = [
             {
+                "role": "system",
+                "content": (
+                    "Answer the user's question concisely and directly using the provided "
+                    "Context Engine graph entities (mapped attributes + source_item_id) and "
+                    "LanceDB unstructured passages. "
+                    "If the question asks for relational attributes that are NOT present in the "
+                    "mapped entity attributes (for example: billing address, payment terms, "
+                    "billing contact email, industry, region, auto-renew, discount cap, payment "
+                    "method, or legal entity), you MUST call the separate Lakehouse SQL MCP tools "
+                    "(list_lakehouse_tables / describe_lakehouse_table / run_lakehouse_sql) using "
+                    "the entity's source_item_id (such as customer_id='c-100' or contract_id='ctr-100') "
+                    "to retrieve the unmapped relational fields from Iceberg, and combine them with "
+                    "the LanceDB passages. "
+                    "If all needed facts are already in the provided context, do NOT call SQL tools. "
+                    "Cite sources inline using [citation_id], [Iceberg: <Entity>], or [SQL MCP: <table>]. "
+                    "Never fabricate values."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Question: {question}\n\nContext Engine (Graph + LanceDB):\n{context_payload}",
+            },
+        ]
+        tools = sql_mcp.openai_tool_schemas() if sql_mcp is not None else None
+        for _ in range(6):
+            req_body: dict[str, Any] = {
                 "model": gateway.settings.extraction_model,
                 "temperature": 0.0,
-                "messages": [
+                "messages": messages,
+            }
+            if tools:
+                req_body["tools"] = tools
+                req_body["tool_choice"] = "auto"
+            resp = gateway._post_with_retry("chat/completions", req_body)
+            msg = resp["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls or sql_mcp is None:
+                return str(msg.get("content") or "").strip(), sql_tool_trace
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"].get("arguments") or "{}"
+                fn_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                result = sql_mcp.call_tool(fn_name, fn_args)
+                sql_tool_trace.append({"tool": fn_name, "arguments": fn_args, "result": result})
+                messages.append(
                     {
-                        "role": "system",
-                        "content": (
-                            "Answer the user's question concisely and directly using ONLY the provided "
-                            "Iceberg relational entity attributes and Google Drive passages. "
-                            "Cite sources inline using [citation_id] or [Iceberg: <Entity>]. "
-                            "If the context has no relevant information, say so clearly."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Question: {question}\n\nContext:\n{context_payload}",
-                    },
-                ],
-            },
-        )
-        return str(resp["choices"][0]["message"]["content"]).strip()
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": fn_name,
+                        "content": json.dumps(result, default=str),
+                    }
+                )
+        return "Unable to complete tool-augmented answer within step budget.", sql_tool_trace
 
     # Concise fallback summary when running without an LLM gateway
     lines: list[str] = []
     if entities_detail:
-        lines.append("Relational (Iceberg) facts:")
+        lines.append("Relational (Iceberg mapped) facts:")
         for ed in entities_detail:
             attr_str = ", ".join(f"{k}={v}" for k, v in ed["attributes"].items()) or "no attributes"
-            lines.append(f"  - {ed['type']} '{ed['label']}': {attr_str}")
+            lines.append(f"  - {ed['type']} '{ed['label']}' (source_item_id={ed['source_item_id']}): {attr_str}")
+    if sql_mcp is not None:
+        q_low = question.lower()
+        unmapped_hints = (
+            "billing",
+            "address",
+            "payment",
+            "discount",
+            "auto_renew",
+            "auto-renew",
+            "legal",
+            "industry",
+            "region",
+        )
+        if any(h in q_low for h in unmapped_hints):
+            cust_ids = [
+                ed["source_item_id"]
+                for ed in entities_detail
+                if ed["type"] == "Customer" and ed.get("source_item_id")
+            ]
+            if cust_ids:
+                cid = str(cust_ids[0]).replace("'", "''")
+                sql = (
+                    "SELECT c.customer_id, c.name, c.billing_address, c.payment_terms, "
+                    "c.billing_contact_email, c.industry, c.region, "
+                    "k.contract_id, k.auto_renew, k.discount_cap_pct, k.payment_method, k.legal_entity "
+                    "FROM crm.customers c "
+                    "LEFT JOIN crm.contracts k ON k.customer_id = c.customer_id "
+                    f"WHERE c.customer_id = '{cid}'"
+                )
+                res = sql_mcp.call_tool("run_lakehouse_sql", {"sql": sql, "limit": 10})
+                sql_tool_trace.append({"tool": "run_lakehouse_sql", "arguments": {"sql": sql}, "result": res})
+                if res.get("rows"):
+                    lines.append("Lakehouse SQL MCP (unmapped Iceberg columns):")
+                    for row in res["rows"]:
+                        lines.append(f"  - {json.dumps(row)}")
     if passages_detail:
-        lines.append("Unstructured (Google Drive) excerpts:")
+        lines.append("Unstructured (LanceDB / Google Drive) excerpts:")
         for p in passages_detail[:3]:
             lines.append(f"  - [{p['citation_id']}] {p['text'].replace(chr(10), ' ')[:240]}")
-    return "\n".join(lines) if lines else "No matching context found for your permissions."
+    return (
+        "\n".join(lines) if lines else "No matching context found for your permissions.",
+        sql_tool_trace,
+    )
 
 
 def _print_correlated_answer(
@@ -400,10 +512,17 @@ def _print_correlated_answer(
     principal: VerifiedPrincipal,
     gateway: Any,
     *,
+    sql_mcp: LakehouseSQLMCPServer | None = None,
     verbose: bool = False,
 ) -> None:
-    answer = _synthesize_answer(question, bundle, svc, principal, gateway)
+    answer, sql_trace = _synthesize_answer(
+        question, bundle, svc, principal, gateway, sql_mcp=sql_mcp
+    )
     print(f"\n{'=' * 72}\n{title}\n{'=' * 72}")
+    if sql_trace:
+        print("\nSeparate Lakehouse SQL MCP Tool Calls:")
+        for call in sql_trace:
+            print(f"  -> {call['tool']}({json.dumps(call['arguments'])})")
     print(f"\nAnswer:\n{answer}\n")
 
     # Compact citations list
@@ -513,6 +632,7 @@ def main() -> None:
     print(f"  -> Migrations applied this run: {applied or ['already up to date']}")
 
     store = PostgresBackedStore(pg_db, readonly=False)
+    store.load_from_postgres()
     lancedb = LanceDBTarget(
         uri=settings.lancedb_uri, storage_options=settings.lancedb_storage_options()
     )
@@ -638,6 +758,7 @@ def main() -> None:
     # Step 5: Run Correlated Sample Use Cases
     print("\n[5/5] Running Sample Cross-Source Correlation Use Cases...")
     svc = QueryService(store, lancedb, settings=settings, gateway=gateway)
+    sql_mcp = LakehouseSQLMCPServer(LakehouseSQLService(settings))
     principal = VerifiedPrincipal(
         user_id=user_email,
         email=user_email,
@@ -662,6 +783,7 @@ def main() -> None:
         svc,
         principal,
         gateway,
+        sql_mcp=sql_mcp,
         verbose=args.verbose,
     )
 
@@ -671,7 +793,7 @@ def main() -> None:
         acme_id = acme_hits[0]["id"]
         card = svc.get_entity(principal=principal, entity_id=acme_id, view="resolved").data["entity"]
         print(f"\n{'=' * 72}\nUse Case 2: Unified Entity Card for {card['label']} ({acme_id})\n{'=' * 72}")
-        print("  Iceberg Relational Attributes:")
+        print("  Iceberg Relational Attributes (mapped subset only):")
         for attr_k, attr_v in card["attributes"].items():
             print(f"    - {attr_k}: {attr_v['value']} (origin={attr_v['origin']})")
         print(f"  Relationship Counts: {card['relationship_counts']}")
@@ -696,15 +818,37 @@ def main() -> None:
         f"visible passages={len(uc3['data']['passages'])} (expected: 0, 0)"
     )
 
+    # Use Case 4: Unmapped Iceberg columns (via separate SQL MCP tool) + LanceDB unstructured notes
+    uc4_q = (
+        "For Acme Corp, what are their billing address, payment terms, and contract discount cap, "
+        "and does their requested Q1 renewal discount fit within that cap given the renewal notes?"
+    )
+    uc4 = svc.get_context(
+        principal=principal,
+        question=uc4_q,
+        view="resolved",
+        max_hops=2,
+    ).to_dict()
+    _print_correlated_answer(
+        "Use Case 4: Unmapped Iceberg Columns (Separate SQL MCP) + LanceDB Unstructured Notes",
+        uc4_q,
+        uc4,
+        svc,
+        principal,
+        gateway,
+        sql_mcp=sql_mcp,
+        verbose=args.verbose,
+    )
+
     if not args.no_interactive:
-        print("\n=== Interactive GraphRAG Q&A (type 'quit' to exit) ===")
+        print("\n=== Interactive GraphRAG + Lakehouse SQL MCP Q&A (type 'quit' to exit) ===")
         while True:
             q = input("\nAsk a question: ").strip()
             if not q or q.lower() in {"quit", "exit"}:
                 break
             ans = svc.get_context(principal=principal, question=q, view="resolved", max_hops=2).to_dict()
             _print_correlated_answer(
-                f"Question: {q}", q, ans, svc, principal, gateway, verbose=args.verbose
+                f"Question: {q}", q, ans, svc, principal, gateway, sql_mcp=sql_mcp, verbose=args.verbose
             )
 
     gateway.close()

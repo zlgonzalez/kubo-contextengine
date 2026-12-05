@@ -11,6 +11,17 @@
         "OIDC_ISSUER": "<SET_VIA_ENV>",
         "OIDC_AUDIENCE": "<SET_VIA_ENV>"
       }
+    },
+    "kubo-lakehouse-sql": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/kubo-contextengine", "kubo-ctx", "serve-sql", "--mcp", "stdio"],
+      "env": {
+        "LAKEKEEPER_URI": "http://localhost:8181/catalog",
+        "LAKEKEEPER_WAREHOUSE": "lakehouse",
+        "S3_ENDPOINT": "http://localhost:9000",
+        "AWS_ACCESS_KEY_ID": "<SET_VIA_ENV>",
+        "AWS_SECRET_ACCESS_KEY": "<SET_VIA_ENV>"
+      }
     }
   }
 }

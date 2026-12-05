@@ -12,8 +12,11 @@ import json
 import logging
 import threading
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+from contextengine.db.age import VALID_LABEL_RE, AgeGraphClient, validate_identifier
 
 if TYPE_CHECKING:
     from contextengine.config import Settings
@@ -68,6 +71,20 @@ class InMemoryStore:
                     return v
         return None
 
+    def persist_graph_batch(
+        self,
+        *,
+        vertices: Sequence[dict[str, Any]] = (),
+        aliases: Sequence[dict[str, Any]] = (),
+        edges: Sequence[dict[str, Any]] = (),
+        mentions: Sequence[dict[str, Any]] = (),
+        deleted_mentions: Sequence[str] = (),
+        deleted_aliases: Sequence[tuple[str, str]] = (),
+        deleted_edges: Sequence[str] = (),
+        deleted_nodes: Sequence[str] = (),
+    ) -> None:
+        """No-op persistence hook for interface parity with PostgresBackedStore."""
+
     def close(self) -> None:
         """No-op close hook for interface parity with PostgresBackedStore."""
 
@@ -75,10 +92,18 @@ class InMemoryStore:
 class PostgresBackedStore(InMemoryStore):
     """InMemoryStore hydrated from and persisted to PostgreSQL 16 + Apache AGE."""
 
-    def __init__(self, db: PostgresDatabase, *, readonly: bool = False) -> None:
+    def __init__(
+        self,
+        db: PostgresDatabase,
+        *,
+        readonly: bool = False,
+        age_client: AgeGraphClient | None = None,
+    ) -> None:
         super().__init__()
         self.db = db
         self.readonly = readonly
+        graph_name = getattr(getattr(db, "settings", None), "age_graph_name", "context_graph")
+        self.age_client = age_client or AgeGraphClient(graph_name)
 
     def load_from_postgres(self, *, principals: list[str] | None = None) -> None:
         """Hydrate registry and graph_mirror state under REPEATABLE READ outside self.lock, then swap atomically."""
@@ -190,8 +215,8 @@ class PostgresBackedStore(InMemoryStore):
 
             cur.execute(
                 "SELECT node_id, entity_type, label, normalized_key, source_system, source_id::text, source_item_id, "
-                "origin, mapping_id::text, extraction_version, properties, property_provenance, "
-                "allowed_principals, cluster_id, updated_at::text FROM graph_mirror.vertex"
+                "origin, mapping_id::text, mapping_version, extraction_version, properties, property_provenance, "
+                "allowed_principals, cluster_id, source_modified_at::text, updated_at::text FROM graph_mirror.vertex"
             )
             vertices: dict[str, dict[str, Any]] = {}
             identity_clusters: dict[str, str] = {}
@@ -206,14 +231,16 @@ class PostgresBackedStore(InMemoryStore):
                     "source_item_id": r[6],
                     "origin": r[7],
                     "mapping_id": r[8],
-                    "extraction_version": r[9],
-                    "properties": r[10] or {},
-                    "property_provenance": r[11] or {},
-                    "allowed_principals": list(r[12] or []),
-                    "cluster_id": r[13] or r[0],
-                    "updated_at": r[14],
+                    "mapping_version": r[9],
+                    "extraction_version": r[10],
+                    "properties": r[11] or {},
+                    "property_provenance": r[12] or {},
+                    "allowed_principals": list(r[13] or []),
+                    "cluster_id": r[14] or r[0],
+                    "source_modified_at": r[15],
+                    "updated_at": r[16],
                 }
-                identity_clusters[r[0]] = r[13] or r[0]
+                identity_clusters[r[0]] = r[14] or r[0]
 
             cur.execute(
                 "SELECT edge_id, edge_type, from_node_id, to_node_id, origin, source_id::text, source_item_id, "
@@ -260,6 +287,35 @@ class PostgresBackedStore(InMemoryStore):
                 for r in cur.fetchall()
             }
 
+            cur.execute(
+                "SELECT mention_id::text, chunk_id, source_item_id, entity_type, surface_text, "
+                "span_start, span_end, extracted_attributes, extraction_confidence, "
+                "linked_node_id, link_score, link_status, decision_id::text, "
+                "extraction_version, created_at::text, COALESCE(allowed_principals, '{}'::text[]) "
+                "FROM extraction.mention"
+            )
+            mentions = {
+                r[0]: {
+                    "mention_id": r[0],
+                    "chunk_id": r[1],
+                    "source_item_id": r[2],
+                    "entity_type": r[3],
+                    "surface_text": r[4],
+                    "span_start": r[5],
+                    "span_end": r[6],
+                    "extracted_attributes": r[7] or {},
+                    "extraction_confidence": r[8],
+                    "linked_node_id": r[9],
+                    "link_score": r[10],
+                    "link_status": r[11],
+                    "decision_id": r[12],
+                    "extraction_version": r[13],
+                    "created_at": r[14],
+                    "allowed_principals": list(r[15] or []),
+                }
+                for r in cur.fetchall()
+            }
+
         with self.lock:
             self.entity_types = entity_types
             self.relationship_types = relationship_types
@@ -270,43 +326,265 @@ class PostgresBackedStore(InMemoryStore):
             self.identity_clusters = identity_clusters
             self.edges = edges
             self.aliases = aliases
+            self.mentions = mentions
+            self.age_vlabels.update(v["entity_type"] for v in vertices.values())
+            self.age_elabels.update(e["edge_type"] for e in edges.values())
+
+    def persist_graph_batch(
+        self,
+        *,
+        vertices: Sequence[dict[str, Any]] = (),
+        aliases: Sequence[dict[str, Any]] = (),
+        edges: Sequence[dict[str, Any]] = (),
+        mentions: Sequence[dict[str, Any]] = (),
+        deleted_mentions: Sequence[str] = (),
+        deleted_aliases: Sequence[tuple[str, str]] = (),
+        deleted_edges: Sequence[str] = (),
+        deleted_nodes: Sequence[str] = (),
+    ) -> None:
+        """Persist vertices, aliases, edges, mentions, and deletes atomically to PostgreSQL + Apache AGE."""
+        if self.readonly:
+            raise RuntimeError("Cannot persist graph changes on read-only PostgresBackedStore")
+        if not (
+            vertices
+            or aliases
+            or edges
+            or mentions
+            or deleted_mentions
+            or deleted_aliases
+            or deleted_edges
+            or deleted_nodes
+        ):
+            return
+
+        with self.db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            for v in vertices:
+                cluster_id = v.get("cluster_id", v["node_id"])
+                cur.execute(
+                    """
+                    INSERT INTO graph_mirror.vertex (
+                        node_id, entity_type, label, normalized_key, source_system, source_id,
+                        source_item_id, origin, mapping_id, mapping_version, extraction_version,
+                        properties, property_provenance, allowed_principals, cluster_id,
+                        source_modified_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s::uuid, %s, %s, %s::uuid, %s, %s,
+                        %s::jsonb, %s::jsonb, %s, %s, %s::timestamptz
+                    )
+                    ON CONFLICT (node_id) DO UPDATE SET
+                        label = EXCLUDED.label,
+                        properties = EXCLUDED.properties,
+                        property_provenance = EXCLUDED.property_provenance,
+                        allowed_principals = EXCLUDED.allowed_principals,
+                        cluster_id = EXCLUDED.cluster_id,
+                        extraction_version = COALESCE(
+                            EXCLUDED.extraction_version, graph_mirror.vertex.extraction_version
+                        ),
+                        source_modified_at = COALESCE(
+                            EXCLUDED.source_modified_at, graph_mirror.vertex.source_modified_at
+                        ),
+                        updated_at = NOW()
+                    """,
+                    (
+                        v["node_id"],
+                        v["entity_type"],
+                        v["label"],
+                        v.get("normalized_key"),
+                        v["source_system"],
+                        v.get("source_id") or None,
+                        v["source_item_id"],
+                        v["origin"],
+                        v.get("mapping_id") or None,
+                        v.get("mapping_version"),
+                        v.get("extraction_version"),
+                        json.dumps(v.get("properties", {})),
+                        json.dumps(v.get("property_provenance", {})),
+                        list(v.get("allowed_principals", [])),
+                        cluster_id,
+                        v.get("source_modified_at") or None,
+                    ),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO graph_mirror.identity_cluster (node_id, cluster_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (node_id) DO UPDATE SET
+                        cluster_id = EXCLUDED.cluster_id,
+                        updated_at = NOW()
+                    """,
+                    (v["node_id"], cluster_id),
+                )
+                safe_label = validate_identifier(v["entity_type"], VALID_LABEL_RE, kind="vertex label")
+                self.age_client.ensure_vlabel(cur, safe_label)
+                self.age_client.execute_cypher(
+                    cur,
+                    f"MERGE (n:{safe_label} {{node_id: $node_id}}) "
+                    "SET n.label = $label, n.origin = $origin, n.cluster_id = $cluster_id "
+                    "RETURN n",
+                    params={
+                        "node_id": v["node_id"],
+                        "label": v["label"],
+                        "origin": v["origin"],
+                        "cluster_id": cluster_id,
+                    },
+                    return_columns=["n"],
+                )
+                self.age_vlabels.add(safe_label)
+
+            for a in aliases:
+                cur.execute(
+                    """
+                    INSERT INTO graph_mirror.alias (
+                        node_id, entity_type, alias, normalized_alias, source,
+                        source_id, source_item_id, confidence, allowed_principals
+                    ) VALUES (%s, %s, %s, %s, %s, %s::uuid, %s, %s, %s)
+                    ON CONFLICT (node_id, normalized_alias) DO UPDATE SET
+                        alias = EXCLUDED.alias,
+                        confidence = COALESCE(EXCLUDED.confidence, graph_mirror.alias.confidence),
+                        allowed_principals = EXCLUDED.allowed_principals
+                    """,
+                    (
+                        a["node_id"],
+                        a["entity_type"],
+                        a["alias"],
+                        a["normalized_alias"],
+                        a["source"],
+                        a.get("source_id") or None,
+                        a.get("source_item_id"),
+                        a.get("confidence"),
+                        list(a.get("allowed_principals", [])),
+                    ),
+                )
+
+            for e in edges:
+                cur.execute(
+                    """
+                    INSERT INTO graph_mirror.edge (
+                        edge_id, edge_type, from_node_id, to_node_id, origin,
+                        source_id, source_item_id, mapping_id, mapping_version,
+                        extraction_version, decision_id, confidence, properties,
+                        allowed_principals
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s::uuid, %s, %s::uuid, %s, %s, %s::uuid,
+                        %s, %s::jsonb, %s
+                    )
+                    ON CONFLICT (edge_id) DO UPDATE SET
+                        properties = EXCLUDED.properties,
+                        confidence = EXCLUDED.confidence,
+                        allowed_principals = EXCLUDED.allowed_principals,
+                        updated_at = NOW()
+                    """,
+                    (
+                        e["edge_id"],
+                        e["edge_type"],
+                        e["from_node_id"],
+                        e["to_node_id"],
+                        e["origin"],
+                        e.get("source_id") or None,
+                        e.get("source_item_id"),
+                        e.get("mapping_id") or None,
+                        e.get("mapping_version"),
+                        e.get("extraction_version"),
+                        e.get("decision_id") or None,
+                        e.get("confidence", 1.0),
+                        json.dumps(e.get("properties", {})),
+                        list(e.get("allowed_principals", [])),
+                    ),
+                )
+                safe_elabel = validate_identifier(e["edge_type"], VALID_LABEL_RE, kind="edge label")
+                self.age_client.ensure_elabel(cur, safe_elabel)
+                self.age_client.execute_cypher(
+                    cur,
+                    f"MATCH (a {{node_id: $from_id}}), (b {{node_id: $to_id}}) "
+                    f"MERGE (a)-[r:{safe_elabel} {{edge_id: $edge_id}}]->(b) "
+                    "SET r.origin = $origin RETURN r",
+                    params={
+                        "from_id": e["from_node_id"],
+                        "to_id": e["to_node_id"],
+                        "edge_id": e["edge_id"],
+                        "origin": e["origin"],
+                    },
+                    return_columns=["r"],
+                )
+                self.age_elabels.add(safe_elabel)
+
+            for m in mentions:
+                cur.execute(
+                    """
+                    INSERT INTO extraction.mention (
+                        mention_id, chunk_id, source_item_id, entity_type, surface_text,
+                        span_start, span_end, extracted_attributes, extraction_confidence,
+                        linked_node_id, link_score, link_status, decision_id,
+                        extraction_version, allowed_principals
+                    ) VALUES (
+                        %s::uuid, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
+                        %s, %s, %s, %s::uuid, %s, %s
+                    )
+                    ON CONFLICT (mention_id) DO UPDATE SET
+                        extracted_attributes = EXCLUDED.extracted_attributes,
+                        linked_node_id = EXCLUDED.linked_node_id,
+                        link_score = EXCLUDED.link_score,
+                        link_status = EXCLUDED.link_status,
+                        decision_id = EXCLUDED.decision_id,
+                        allowed_principals = EXCLUDED.allowed_principals
+                    """,
+                    (
+                        m["mention_id"],
+                        m["chunk_id"],
+                        m["source_item_id"],
+                        m["entity_type"],
+                        m["surface_text"],
+                        m["span_start"],
+                        m["span_end"],
+                        json.dumps(m.get("extracted_attributes", {})),
+                        m["extraction_confidence"],
+                        m.get("linked_node_id"),
+                        m.get("link_score"),
+                        m["link_status"],
+                        m.get("decision_id") or None,
+                        m["extraction_version"],
+                        list(m.get("allowed_principals", [])),
+                    ),
+                )
+
+            for mid in deleted_mentions:
+                cur.execute("DELETE FROM extraction.mention WHERE mention_id = %s::uuid", (mid,))
+
+            for node_id, norm_alias in deleted_aliases:
+                cur.execute(
+                    "DELETE FROM graph_mirror.alias WHERE node_id = %s AND normalized_alias = %s",
+                    (node_id, norm_alias),
+                )
+
+            for eid in deleted_edges:
+                cur.execute("DELETE FROM graph_mirror.edge WHERE edge_id = %s", (eid,))
+                self.age_client.execute_cypher(
+                    cur,
+                    "MATCH ()-[r {edge_id: $edge_id}]-() DELETE r",
+                    params={"edge_id": eid},
+                    return_columns=["v"],
+                )
+
+            for nid in deleted_nodes:
+                cur.execute("DELETE FROM graph_mirror.vertex WHERE node_id = %s", (nid,))
+                self.age_client.execute_cypher(
+                    cur,
+                    "MATCH (n {node_id: $node_id}) DETACH DELETE n",
+                    params={"node_id": nid},
+                    return_columns=["v"],
+                )
 
     def persist_vertex(self, v: dict[str, Any]) -> None:
-        if self.readonly:
-            raise RuntimeError("Cannot persist vertex on read-only PostgresBackedStore")
-        with self.db.rw_connection() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO graph_mirror.vertex (
-                    node_id, entity_type, label, normalized_key, source_system, source_item_id,
-                    origin, mapping_id, extraction_version, properties, property_provenance,
-                    allowed_principals, cluster_id
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::uuid, %s, %s::jsonb, %s::jsonb, %s, %s)
-                ON CONFLICT (node_id) DO UPDATE SET
-                    label = EXCLUDED.label,
-                    properties = EXCLUDED.properties,
-                    property_provenance = EXCLUDED.property_provenance,
-                    allowed_principals = EXCLUDED.allowed_principals,
-                    cluster_id = EXCLUDED.cluster_id,
-                    updated_at = NOW()
-                """,
-                (
-                    v["node_id"],
-                    v["entity_type"],
-                    v["label"],
-                    v.get("normalized_key"),
-                    v["source_system"],
-                    v["source_item_id"],
-                    v["origin"],
-                    v.get("mapping_id"),
-                    v.get("extraction_version"),
-                    json.dumps(v.get("properties", {})),
-                    json.dumps(v.get("property_provenance", {})),
-                    list(v.get("allowed_principals", [])),
-                    v.get("cluster_id", v["node_id"]),
-                ),
-            )
-            conn.commit()
+        self.persist_graph_batch(vertices=[v])
+
+    def persist_edge(self, e: dict[str, Any]) -> None:
+        self.persist_graph_batch(edges=[e])
+
+    def persist_alias(self, a: dict[str, Any]) -> None:
+        self.persist_graph_batch(aliases=[a])
+
+    def persist_mention(self, m: dict[str, Any]) -> None:
+        self.persist_graph_batch(mentions=[m])
 
     def close(self) -> None:
         self.db.close()

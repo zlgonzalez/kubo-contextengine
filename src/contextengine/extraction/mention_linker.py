@@ -82,12 +82,23 @@ class MentionLinker:
 
         return sorted(scored.items(), key=lambda x: x[1], reverse=True)
 
+    @staticmethod
+    def _normalize_chunk_source_system(source_type: str) -> str:
+        st = (source_type or "").strip().lower()
+        if st.startswith("gdrive"):
+            return "gdrive"
+        if st.startswith("gchat"):
+            return "gchat"
+        if st.startswith("iceberg"):
+            return "iceberg"
+        return "extracted"
+
     def _ensure_chunk_vertex(self, chunk: ChunkRecord) -> str:
         now = datetime.now(UTC).isoformat()
         self.store.vertices[chunk.chunk_id] = {
             "node_id": chunk.chunk_id,
             "entity_type": "Chunk",
-            "source_system": "gdrive" if chunk.source_type.startswith("gdrive") else chunk.source_type,
+            "source_system": self._normalize_chunk_source_system(chunk.source_type),
             "source_id": chunk.source_id,
             "source_item_id": chunk.source_item_id,
             "origin": "mapped",
@@ -109,6 +120,7 @@ class MentionLinker:
             "source_modified_at": chunk.source_modified_at,
             "updated_at": now,
         }
+        self.store.identity_clusters[chunk.chunk_id] = chunk.chunk_id
         return chunk.chunk_id
 
     def _upsert_mentions_edge(
@@ -123,11 +135,11 @@ class MentionLinker:
         link_score: float,
         decision_id: str | None,
         extraction_version: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         now = datetime.now(UTC).isoformat()
         edge_id = derive_edge_id("MENTIONS", chunk.chunk_id, target_node_id, discriminator=f"{span_start}:{span_end}")
         target_v = self.store.vertices.get(target_node_id, {})
-        self.store.edges[edge_id] = {
+        edge_rec = {
             "edge_id": edge_id,
             "edge_type": "MENTIONS",
             "from_node_id": chunk.chunk_id,
@@ -153,6 +165,8 @@ class MentionLinker:
             "allowed_principals": list(chunk.allowed_principals),
             "updated_at": now,
         }
+        self.store.edges[edge_id] = edge_rec
+        return edge_rec
 
     def link_chunk_extraction(
         self,
@@ -163,6 +177,12 @@ class MentionLinker:
         """Link extracted mentions + dictionary hits to graph vertices and persist MENTIONS & extracted edges."""
         outcome = MentionLinkOutcome()
         self._ensure_chunk_vertex(chunk)
+        written_vertices: dict[str, dict[str, Any]] = {
+            chunk.chunk_id: self.store.vertices[chunk.chunk_id]
+        }
+        written_aliases: list[dict[str, Any]] = []
+        written_edges: dict[str, dict[str, Any]] = {}
+        written_mentions: list[dict[str, Any]] = []
         now = datetime.now(UTC).isoformat()
 
         # Merge dictionary hits with LLM mentions (dedup by surface_text + entity_type)
@@ -224,10 +244,12 @@ class MentionLinker:
 
             if low_conf or ambiguous or in_review_band:
                 # Route to review queue (FR-023, SC-004); excluded from default traversals
-                self.store.mentions[mention_id] = {
+                review_mention = {
                     "mention_id": mention_id,
                     "chunk_id": chunk.chunk_id,
+                    "source_id": chunk.source_id,
                     "source_item_id": chunk.source_item_id,
+                    "allowed_principals": list(chunk.allowed_principals),
                     "entity_type": mention.entity_type,
                     "surface_text": mention.surface_text,
                     "span_start": mention.span_start,
@@ -241,6 +263,8 @@ class MentionLinker:
                     "extraction_version": extraction_version,
                     "created_at": now,
                 }
+                self.store.mentions[mention_id] = review_mention
+                written_mentions.append(review_mention)
                 self.ledger.enqueue_review(
                     kind="mention",
                     mention_id=mention_id,
@@ -251,10 +275,12 @@ class MentionLinker:
 
             if candidates and candidates[0][1] >= self.link_threshold:
                 target_id, score = candidates[0]
-                self.store.mentions[mention_id] = {
+                linked_mention = {
                     "mention_id": mention_id,
                     "chunk_id": chunk.chunk_id,
+                    "source_id": chunk.source_id,
                     "source_item_id": chunk.source_item_id,
+                    "allowed_principals": list(chunk.allowed_principals),
                     "entity_type": mention.entity_type,
                     "surface_text": mention.surface_text,
                     "span_start": mention.span_start,
@@ -268,7 +294,9 @@ class MentionLinker:
                     "extraction_version": extraction_version,
                     "created_at": now,
                 }
-                self._upsert_mentions_edge(
+                self.store.mentions[mention_id] = linked_mention
+                written_mentions.append(linked_mention)
+                mentions_edge = self._upsert_mentions_edge(
                     chunk,
                     target_id,
                     mention_id=mention_id,
@@ -279,6 +307,7 @@ class MentionLinker:
                     decision_id=None,
                     extraction_version=extraction_version,
                 )
+                written_edges[mentions_edge["edge_id"]] = mentions_edge
                 # Merge extracted attributes onto target vertex with chunk-scoped ACL provenance (FR-046, SEC-03)
                 target_v = self.store.vertices.get(target_id)
                 if target_v is None:
@@ -299,6 +328,8 @@ class MentionLinker:
                             "allowed_principals": list(chunk.allowed_principals),
                         }
                     )
+                if mention.attributes:
+                    written_vertices[target_id] = target_v
                 surface_to_node[mention.surface_text.strip().lower()] = target_id
                 outcome.linked_entity_ids.append(target_id)
                 outcome.linked_cluster_ids.append(target_v["cluster_id"])
@@ -308,7 +339,7 @@ class MentionLinker:
                 # Unmatched confident mention -> new unstructured-origin entity (FR-021)
                 new_nid = derive_node_id(mention.entity_type, "extracted", [mention.surface_text])
                 if new_nid not in self.store.vertices:
-                    self.store.vertices[new_nid] = {
+                    new_vertex = {
                         "node_id": new_nid,
                         "entity_type": mention.entity_type,
                         "source_system": "extracted",
@@ -339,8 +370,9 @@ class MentionLinker:
                         "source_modified_at": chunk.source_modified_at,
                         "updated_at": now,
                     }
+                    self.store.vertices[new_nid] = new_vertex
                     self.store.identity_clusters[new_nid] = new_nid
-                    self.store.aliases[(new_nid, mention.surface_text.strip().lower())] = {
+                    alias_rec = {
                         "node_id": new_nid,
                         "entity_type": mention.entity_type,
                         "alias": mention.surface_text.strip(),
@@ -350,8 +382,11 @@ class MentionLinker:
                         "source_item_id": chunk.source_item_id,
                         "allowed_principals": list(chunk.allowed_principals),
                     }
+                    self.store.aliases[(new_nid, mention.surface_text.strip().lower())] = alias_rec
+                    written_vertices[new_nid] = new_vertex
+                    written_aliases.append(alias_rec)
                     outcome.entities_created += 1
-                self.store.mentions[mention_id] = {
+                new_entity_mention = {
                     "mention_id": mention_id,
                     "chunk_id": chunk.chunk_id,
                     "source_id": chunk.source_id,
@@ -370,7 +405,9 @@ class MentionLinker:
                     "extraction_version": extraction_version,
                     "created_at": now,
                 }
-                self._upsert_mentions_edge(
+                self.store.mentions[mention_id] = new_entity_mention
+                written_mentions.append(new_entity_mention)
+                mentions_edge = self._upsert_mentions_edge(
                     chunk,
                     new_nid,
                     mention_id=mention_id,
@@ -381,6 +418,7 @@ class MentionLinker:
                     decision_id=None,
                     extraction_version=extraction_version,
                 )
+                written_edges[mentions_edge["edge_id"]] = mentions_edge
                 surface_to_node[mention.surface_text.strip().lower()] = new_nid
                 outcome.linked_entity_ids.append(new_nid)
                 outcome.linked_cluster_ids.append(new_nid)
@@ -403,7 +441,7 @@ class MentionLinker:
             if not from_nid or not to_nid or from_nid == to_nid:
                 continue
             eid = derive_edge_id(rel.predicate, from_nid, to_nid, discriminator=chunk.chunk_id)
-            self.store.edges[eid] = {
+            rel_edge = {
                 "edge_id": eid,
                 "edge_type": rel.predicate,
                 "from_node_id": from_nid,
@@ -425,7 +463,16 @@ class MentionLinker:
                 "allowed_principals": list(chunk.allowed_principals),
                 "updated_at": now,
             }
+            self.store.edges[eid] = rel_edge
+            written_edges[eid] = rel_edge
             outcome.extracted_edges_created += 1
+
+        self.store.persist_graph_batch(
+            vertices=list(written_vertices.values()),
+            aliases=written_aliases,
+            edges=list(written_edges.values()),
+            mentions=written_mentions,
+        )
 
         outcome.linked_entity_ids = sorted(set(outcome.linked_entity_ids))
         outcome.linked_cluster_ids = sorted(set(outcome.linked_cluster_ids))
@@ -438,14 +485,17 @@ class MentionLinker:
         if not cid_set:
             return
         with self.store.lock:
-            for cid in cid_set:
+            deleted_cids = [cid for cid in cid_set if cid in self.store.vertices]
+            for cid in deleted_cids:
                 self.store.vertices.pop(cid, None)
-            for eid in [
+                self.store.identity_clusters.pop(cid, None)
+            deleted_eids = [
                 eid
                 for eid, e in self.store.edges.items()
                 if e["from_node_id"] in cid_set
                 or e.get("properties", {}).get("chunk_id") in cid_set
-            ]:
+            ]
+            for eid in deleted_eids:
                 self.store.edges.pop(eid, None)
             deleted_mids: list[str] = []
             for mid, m in list(self.store.mentions.items()):
@@ -464,6 +514,11 @@ class MentionLinker:
             for r in self.store.review_queue.values():
                 if r.get("mention_id") in deleted_mids and r["status"] == "pending":
                     r["status"] = "invalidated"
+            self.store.persist_graph_batch(
+                deleted_mentions=deleted_mids,
+                deleted_edges=deleted_eids,
+                deleted_nodes=deleted_cids,
+            )
 
     def cleanup_source_item(self, source_item_id: str, *, source_id: str | None = None) -> None:
         """Remove Chunk vertices, MENTIONS, extracted edges, orphan aliases, and unstructured-only vertices."""
@@ -482,11 +537,13 @@ class MentionLinker:
             ]
             for cid in chunk_ids:
                 self.store.vertices.pop(cid, None)
-            for eid in [
+                self.store.identity_clusters.pop(cid, None)
+            deleted_eids = [
                 eid
                 for eid, e in self.store.edges.items()
                 if _matches_item(e) and e.get("origin") == "extracted"
-            ]:
+            ]
+            for eid in deleted_eids:
                 self.store.edges.pop(eid, None)
             deleted_mention_ids = [
                 mid
@@ -506,6 +563,7 @@ class MentionLinker:
                 if v.get("origin") == "extracted" and _matches_item(v)
             ]
             cm = ClusterManager(self.store)
+            updated_neighbor_ids: set[str] = set()
             for nid in deleted_nodes:
                 neighbors = [
                     e["to_node_id"] if e["from_node_id"] == nid else e["from_node_id"]
@@ -520,12 +578,14 @@ class MentionLinker:
                     if e["from_node_id"] == nid or e["to_node_id"] == nid
                 ]:
                     self.store.edges.pop(eid, None)
+                    deleted_eids.append(eid)
                 for nb in neighbors:
                     if nb in self.store.vertices:
                         cm.recompute_after_edge_removal(nb, nb)
+                        updated_neighbor_ids.add(nb)
 
             deleted_node_set = set(deleted_nodes)
-            for key in [
+            deleted_alias_keys = [
                 k
                 for k, a in self.store.aliases.items()
                 if k[0] in deleted_node_set
@@ -533,5 +593,18 @@ class MentionLinker:
                     a.get("source_item_id") == source_item_id
                     and (source_id is None or a.get("source_id") in {None, source_id})
                 )
-            ]:
+            ]
+            for key in deleted_alias_keys:
                 self.store.aliases.pop(key, None)
+
+            all_deleted_nodes = list(dict.fromkeys([*chunk_ids, *deleted_nodes]))
+            updated_vertices = [
+                self.store.vertices[nb] for nb in updated_neighbor_ids if nb in self.store.vertices
+            ]
+            self.store.persist_graph_batch(
+                vertices=updated_vertices,
+                deleted_mentions=deleted_mention_ids,
+                deleted_aliases=deleted_alias_keys,
+                deleted_edges=list(dict.fromkeys(deleted_eids)),
+                deleted_nodes=all_deleted_nodes,
+            )
