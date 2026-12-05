@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from contextengine.db.backend import InMemoryStore
+from contextengine.db.backend import InMemoryStore, PostgresBackedStore
 from contextengine.registry.models import (
     EntityTypeSpec,
     MappingSpec,
@@ -113,6 +113,11 @@ class RegistryStore:
 
     def __init__(self, store: InMemoryStore) -> None:
         self.store = store
+
+    def _pg_db(self) -> Any:
+        if isinstance(self.store, PostgresBackedStore) and not self.store.readonly:
+            return self.store.db
+        return None
 
     # --- Entity Types ---
     def create_entity_type(
@@ -287,23 +292,49 @@ class RegistryStore:
     # --- Sources ---
     def register_source(self, spec: SourceSpec) -> SourceRecord:
         validate_no_raw_secrets(spec.config)
-        if spec.name in self.store.sources:
-            existing = self.store.sources[spec.name]
-            existing["config"] = dict(spec.config)
-            existing["enabled"] = spec.enabled
-            return SourceRecord.model_validate(existing)
-        rec = {
-            "id": str(uuid.uuid4()),
-            "name": spec.name,
-            "source_type": spec.source_type,
-            "config": dict(spec.config),
-            "enabled": spec.enabled,
-            "last_sync_at": None,
-            "last_sync_status": None,
-            "watermark": {},
-        }
-        self.store.sources[spec.name] = rec
-        return SourceRecord.model_validate(rec)
+        with self.store.lock:
+            if spec.name in self.store.sources:
+                existing = self.store.sources[spec.name]
+                existing["config"] = dict(spec.config)
+                existing["enabled"] = spec.enabled
+                rec = existing
+            else:
+                rec = {
+                    "id": str(uuid.uuid4()),
+                    "name": spec.name,
+                    "source_type": spec.source_type,
+                    "config": dict(spec.config),
+                    "enabled": spec.enabled,
+                    "last_sync_at": None,
+                    "last_sync_status": None,
+                    "watermark": {},
+                }
+                self.store.sources[spec.name] = rec
+            pg_db = self._pg_db()
+            if pg_db is not None:
+                with pg_db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO registry.source (id, name, source_type, config, enabled, watermark)
+                        VALUES (%s::uuid, %s, %s, %s::jsonb, %s, %s::jsonb)
+                        ON CONFLICT (name) DO UPDATE SET
+                            config = EXCLUDED.config,
+                            enabled = EXCLUDED.enabled
+                        RETURNING id::text
+                        """,
+                        (
+                            rec["id"],
+                            rec["name"],
+                            rec["source_type"],
+                            json.dumps(rec["config"]),
+                            rec["enabled"],
+                            json.dumps(rec.get("watermark", {})),
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        rec["id"] = row[0]
+            return SourceRecord.model_validate(rec)
 
     def get_source(self, name: str) -> SourceRecord | None:
         raw = self.store.sources.get(name)
@@ -371,6 +402,36 @@ class RegistryStore:
                 if m["status"] == "active":
                     m["status"] = "deprecated"
         self.store.mappings.append(record)
+        pg_db = self._pg_db()
+        if pg_db is not None:
+            with pg_db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
+                if activate:
+                    cur.execute(
+                        "UPDATE registry.mapping SET status = 'deprecated' WHERE name = %s AND status = 'active'",
+                        (spec.name,),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO registry.mapping (id, name, version, status, source_id, spec, created_by)
+                    VALUES (%s::uuid, %s, %s, %s, %s::uuid, %s::jsonb, %s)
+                    ON CONFLICT (name, version) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        spec = EXCLUDED.spec
+                    RETURNING id::text
+                    """,
+                    (
+                        record["id"],
+                        record["name"],
+                        record["version"],
+                        record["status"],
+                        record["source_id"],
+                        json.dumps(record["spec"]),
+                        record["created_by"],
+                    ),
+                )
+                row = cur.fetchone()
+                if row:
+                    record["id"] = row[0]
         return record
 
     def list_mappings(
