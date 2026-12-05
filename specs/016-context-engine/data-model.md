@@ -224,3 +224,14 @@ Table: `context_chunks`
 | `allowed_principals` | `list<utf8>` | Denormalized ACL principals for pushdown `WHERE` filtering |
 | `source_modified_at` | `timestamp[us, tz=UTC]` | Source timestamp for freshness & time-range filters |
 | `ingested_at` | `timestamp[us, tz=UTC]` | Last ingestion timestamp |
+
+
+---
+
+## Migration Alignment Notes (`003`–`006`)
+
+- `graph_mirror.vertex`, `graph_mirror.edge`, `graph_mirror.alias`, and `extraction.mention` enforce `FORCE ROW LEVEL SECURITY` for `context_engine_ro` via `allowed_principals && acl.current_principals()` bound once per transaction by `acl.set_request_principals(TEXT[])` (Migrations `003`–`004`).
+- `graph_mirror.alias` includes `source_id`, `source_item_id`, `confidence`, and `allowed_principals`; `linkage.decision.ruleset_id` is nullable for human-only adjudications (Migration `003`).
+- `extraction.mention` includes `source_id UUID REFERENCES registry.source(id) ON DELETE CASCADE` and `allowed_principals TEXT[]` with GIN and `(source_id, source_item_id)` indexes for scoped ACL revocation (Migrations `004`, `006`).
+- Apache AGE vertex/edge label tables (`context_graph."<Label>"`) receive functional B-tree indexes on `node_id` and `edge_id` properties when provisioned by `AgeGraphClient.ensure_vlabel` / `ensure_elabel`.
+- CocoIndex v1.3 incremental flow state is persisted in local LMDB (`COCOINDEX_DB_PATH`).

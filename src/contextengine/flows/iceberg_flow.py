@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
@@ -42,12 +43,12 @@ def run_iceberg_coco_flow(
     if cached is not None:
         app, state = cached
     else:
-        state = {}
+        state = {"lock": threading.Lock()}
 
         @cocoindex.fn(memo=True)
         def project_iceberg_snapshot(table_name: str, snapshot_id: str, fingerprint: str) -> str:
             _ = (table_name, snapshot_id)
-            runner._sync_tabular_batch(source_rec, state["batch"], state["stats"])
+            runner._sync_tabular_batch(state["source_rec"], state["batch"], state["stats"])
             return fingerprint
 
         @cocoindex.fn
@@ -67,21 +68,23 @@ def run_iceberg_coco_flow(
         if app_cache is not None:
             app_cache[app_name] = (app, state)
 
-    state["batch"] = batch
-    state["stats"] = stats
-    state["table"] = batch.table
-    state["snapshot_id"] = batch.snapshot_id
-    state["fingerprint"] = batch_fingerprint
+    with state["lock"]:
+        state["source_rec"] = source_rec
+        state["batch"] = batch
+        state["stats"] = stats
+        state["table"] = batch.table
+        state["snapshot_id"] = batch.snapshot_id
+        state["fingerprint"] = batch_fingerprint
 
-    try:
-        app.update_blocking()
-        with runner.store.lock:
-            source_rec["watermark"] = {**watermark, "snapshot_id": batch.snapshot_id}
-            source_rec["last_sync_at"] = datetime.now(UTC).isoformat()
-            source_rec["last_sync_status"] = "ok"
-    except Exception:
-        with runner.store.lock:
-            source_rec["last_sync_at"] = datetime.now(UTC).isoformat()
-            source_rec["last_sync_status"] = "error"
-        raise
+        try:
+            app.update_blocking()
+            with runner.store.lock:
+                source_rec["watermark"] = {**watermark, "snapshot_id": batch.snapshot_id}
+                source_rec["last_sync_at"] = datetime.now(UTC).isoformat()
+                source_rec["last_sync_status"] = "ok"
+        except Exception:
+            with runner.store.lock:
+                source_rec["last_sync_at"] = datetime.now(UTC).isoformat()
+                source_rec["last_sync_status"] = "error"
+            raise
     return stats

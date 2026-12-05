@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -53,8 +54,12 @@ class AIGatewayClient:
     ) -> None:
         self.settings = settings
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(timeout=settings.ai_gateway_timeout_s)
+        self._client = http_client or httpx.Client(
+            timeout=httpx.Timeout(settings.ai_gateway_timeout_s, connect=5.0),
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        )
         self._sleep = sleep_fn
+        self._call_lock = threading.Lock()
         self.call_count = 0
 
     def close(self) -> None:
@@ -89,7 +94,8 @@ class AIGatewayClient:
 
         for attempt in range(max_attempts):
             try:
-                self.call_count += 1
+                with self._call_lock:
+                    self.call_count += 1
                 resp = self._client.post(url, headers=self._headers(), json=body)
                 if resp.status_code in {429, 500, 502, 503, 504}:
                     raise GatewayError(f"Gateway HTTP {resp.status_code}: {resp.text[:200]}", retryable=True)

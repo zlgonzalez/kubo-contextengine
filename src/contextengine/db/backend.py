@@ -85,6 +85,23 @@ class InMemoryStore:
     ) -> None:
         """No-op persistence hook for interface parity with PostgresBackedStore."""
 
+    def persist_vertex(self, v: dict[str, Any]) -> None:
+        """No-op persistence hook for interface parity with PostgresBackedStore."""
+
+    def persist_edge(self, e: dict[str, Any]) -> None:
+        """No-op persistence hook for interface parity with PostgresBackedStore."""
+
+    def persist_alias(self, a: dict[str, Any]) -> None:
+        """No-op persistence hook for interface parity with PostgresBackedStore."""
+
+    def persist_mention(self, m: dict[str, Any]) -> None:
+        """No-op persistence hook for interface parity with PostgresBackedStore."""
+
+    def persist_item_acl(
+        self, source_id: str, source_item_id: str, allowed_principals: Sequence[str]
+    ) -> None:
+        """No-op ACL persistence hook for interface parity with PostgresBackedStore."""
+
     def close(self) -> None:
         """No-op close hook for interface parity with PostgresBackedStore."""
 
@@ -288,7 +305,7 @@ class PostgresBackedStore(InMemoryStore):
             }
 
             cur.execute(
-                "SELECT mention_id::text, chunk_id, source_item_id, entity_type, surface_text, "
+                "SELECT mention_id::text, chunk_id, source_id::text, source_item_id, entity_type, surface_text, "
                 "span_start, span_end, extracted_attributes, extraction_confidence, "
                 "linked_node_id, link_score, link_status, decision_id::text, "
                 "extraction_version, created_at::text, COALESCE(allowed_principals, '{}'::text[]) "
@@ -298,20 +315,21 @@ class PostgresBackedStore(InMemoryStore):
                 r[0]: {
                     "mention_id": r[0],
                     "chunk_id": r[1],
-                    "source_item_id": r[2],
-                    "entity_type": r[3],
-                    "surface_text": r[4],
-                    "span_start": r[5],
-                    "span_end": r[6],
-                    "extracted_attributes": r[7] or {},
-                    "extraction_confidence": r[8],
-                    "linked_node_id": r[9],
-                    "link_score": r[10],
-                    "link_status": r[11],
-                    "decision_id": r[12],
-                    "extraction_version": r[13],
-                    "created_at": r[14],
-                    "allowed_principals": list(r[15] or []),
+                    "source_id": r[2],
+                    "source_item_id": r[3],
+                    "entity_type": r[4],
+                    "surface_text": r[5],
+                    "span_start": r[6],
+                    "span_end": r[7],
+                    "extracted_attributes": r[8] or {},
+                    "extraction_confidence": r[9],
+                    "linked_node_id": r[10],
+                    "link_score": r[11],
+                    "link_status": r[12],
+                    "decision_id": r[13],
+                    "extraction_version": r[14],
+                    "created_at": r[15],
+                    "allowed_principals": list(r[16] or []),
                 }
                 for r in cur.fetchall()
             }
@@ -329,6 +347,75 @@ class PostgresBackedStore(InMemoryStore):
             self.mentions = mentions
             self.age_vlabels.update(v["entity_type"] for v in vertices.values())
             self.age_elabels.update(e["edge_type"] for e in edges.values())
+
+    def snapshot_for_principals(self, principals: Sequence[str]) -> InMemoryStore:
+        """Hydrate an isolated per-request InMemoryStore snapshot under PostgreSQL FORCE RLS (BLAST-01)."""
+        loader = PostgresBackedStore(self.db, readonly=True, age_client=self.age_client)
+        loader.load_from_postgres(principals=list(principals))
+        snap = InMemoryStore(
+            entity_types=loader.entity_types,
+            relationship_types=loader.relationship_types,
+            sources=loader.sources,
+            vertices=loader.vertices,
+            edges=loader.edges,
+            aliases=loader.aliases,
+            identity_clusters=loader.identity_clusters,
+            mentions=loader.mentions,
+            age_vlabels=set(loader.age_vlabels),
+            age_elabels=set(loader.age_elabels),
+        )
+        return snap
+
+    def persist_item_acl(
+        self, source_id: str, source_item_id: str, allowed_principals: Sequence[str]
+    ) -> None:
+        """Atomically persist item ACL and propagate allowed_principals across PostgreSQL tables."""
+        if self.readonly:
+            raise RuntimeError("Cannot persist item ACL on read-only PostgresBackedStore")
+        norm = sorted({p.strip().lower() for p in allowed_principals if p.strip()})
+        with self.db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO acl.item_acl (source_id, source_item_id, allowed_principals, synced_at)
+                VALUES (%s::uuid, %s, %s, NOW())
+                ON CONFLICT (source_id, source_item_id) DO UPDATE SET
+                    allowed_principals = EXCLUDED.allowed_principals,
+                    synced_at = NOW()
+                """,
+                (source_id, source_item_id, norm),
+            )
+            cur.execute(
+                """
+                UPDATE graph_mirror.vertex
+                   SET allowed_principals = %s, updated_at = NOW()
+                 WHERE source_id = %s::uuid AND source_item_id = %s
+                """,
+                (norm, source_id, source_item_id),
+            )
+            cur.execute(
+                """
+                UPDATE graph_mirror.edge
+                   SET allowed_principals = %s, updated_at = NOW()
+                 WHERE source_id = %s::uuid AND source_item_id = %s
+                """,
+                (norm, source_id, source_item_id),
+            )
+            cur.execute(
+                """
+                UPDATE graph_mirror.alias
+                   SET allowed_principals = %s
+                 WHERE source_id = %s::uuid AND source_item_id = %s
+                """,
+                (norm, source_id, source_item_id),
+            )
+            cur.execute(
+                """
+                UPDATE extraction.mention
+                   SET allowed_principals = %s
+                 WHERE source_id = %s::uuid AND source_item_id = %s
+                """,
+                (norm, source_id, source_item_id),
+            )
 
     def persist_graph_batch(
         self,
@@ -456,6 +543,12 @@ class PostgresBackedStore(InMemoryStore):
                     ),
                 )
 
+            node_labels: dict[str, str] = {
+                nid: v["entity_type"] for nid, v in self.vertices.items()
+            }
+            for v in vertices:
+                node_labels[v["node_id"]] = v["entity_type"]
+
             for e in edges:
                 cur.execute(
                     """
@@ -493,9 +586,21 @@ class PostgresBackedStore(InMemoryStore):
                 )
                 safe_elabel = validate_identifier(e["edge_type"], VALID_LABEL_RE, kind="edge label")
                 self.age_client.ensure_elabel(cur, safe_elabel)
+                from_label = node_labels.get(e["from_node_id"])
+                to_label = node_labels.get(e["to_node_id"])
+                from_pat = (
+                    f"(a:{validate_identifier(from_label, VALID_LABEL_RE, kind='vertex label')} {{node_id: $from_id}})"
+                    if from_label
+                    else "(a {node_id: $from_id})"
+                )
+                to_pat = (
+                    f"(b:{validate_identifier(to_label, VALID_LABEL_RE, kind='vertex label')} {{node_id: $to_id}})"
+                    if to_label
+                    else "(b {node_id: $to_id})"
+                )
                 self.age_client.execute_cypher(
                     cur,
-                    f"MATCH (a {{node_id: $from_id}}), (b {{node_id: $to_id}}) "
+                    f"MATCH {from_pat}, {to_pat} "
                     f"MERGE (a)-[r:{safe_elabel} {{edge_id: $edge_id}}]->(b) "
                     "SET r.origin = $origin RETURN r",
                     params={
@@ -512,15 +617,16 @@ class PostgresBackedStore(InMemoryStore):
                 cur.execute(
                     """
                     INSERT INTO extraction.mention (
-                        mention_id, chunk_id, source_item_id, entity_type, surface_text,
+                        mention_id, chunk_id, source_id, source_item_id, entity_type, surface_text,
                         span_start, span_end, extracted_attributes, extraction_confidence,
                         linked_node_id, link_score, link_status, decision_id,
                         extraction_version, allowed_principals
                     ) VALUES (
-                        %s::uuid, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
+                        %s::uuid, %s, %s::uuid, %s, %s, %s, %s, %s, %s::jsonb, %s,
                         %s, %s, %s, %s::uuid, %s, %s
                     )
                     ON CONFLICT (mention_id) DO UPDATE SET
+                        source_id = COALESCE(EXCLUDED.source_id, extraction.mention.source_id),
                         extracted_attributes = EXCLUDED.extracted_attributes,
                         linked_node_id = EXCLUDED.linked_node_id,
                         link_score = EXCLUDED.link_score,
@@ -531,6 +637,7 @@ class PostgresBackedStore(InMemoryStore):
                     (
                         m["mention_id"],
                         m["chunk_id"],
+                        m.get("source_id") or None,
                         m["source_item_id"],
                         m["entity_type"],
                         m["surface_text"],
@@ -599,7 +706,12 @@ def create_store(settings: Settings, *, readonly: bool = False) -> InMemoryStore
         db = PostgresDatabase(settings)
         pg_store = PostgresBackedStore(db, readonly=readonly)
         try:
-            pg_store.load_from_postgres()
+            if readonly:
+                # Verify RO connectivity without loading 0 rows under FORCE RLS; QueryService hydrates per request
+                with db.ro_connection() as conn, conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+            else:
+                pg_store.load_from_postgres()
             return pg_store
         except Exception as exc:
             db.close()

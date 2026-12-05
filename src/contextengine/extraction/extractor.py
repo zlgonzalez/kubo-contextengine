@@ -82,10 +82,11 @@ class EntityExtractor:
         schema_ver = self.registry.active_schema_version_hash()
         model_name = self.gateway.settings.extraction_model if self.gateway else "offline"
 
-        # Check cache for any entry matching (chunk_hash, schema_ver, model_name, *)
-        for (c_hash, s_ver, m_name, m_ver), cached in self.store.chunk_cache.items():
-            if c_hash == chunk_hash and s_ver == schema_ver and m_name == model_name:
-                return ExtractionPayload.model_validate(cached), f"{s_ver}:{m_name}:{m_ver}"
+        # Check cache under store.lock for any entry matching (chunk_hash, schema_ver, model_name, *)
+        with self.store.lock:
+            for (c_hash, s_ver, m_name, m_ver), cached in self.store.chunk_cache.items():
+                if c_hash == chunk_hash and s_ver == schema_ver and m_name == model_name:
+                    return ExtractionPayload.model_validate(cached), f"{s_ver}:{m_name}:{m_ver}"
 
         if self.gateway is None:
             return ExtractionPayload(), f"{schema_ver}:offline:none"
@@ -97,5 +98,9 @@ class EntityExtractor:
         )
         payload: ExtractionPayload = result.payload
         cache_key = (chunk_hash, schema_ver, result.model_name, result.model_version)
-        self.store.chunk_cache[cache_key] = payload.model_dump()
+        with self.store.lock:
+            if len(self.store.chunk_cache) >= 4096:
+                oldest_key = next(iter(self.store.chunk_cache))
+                self.store.chunk_cache.pop(oldest_key, None)
+            self.store.chunk_cache[cache_key] = payload.model_dump()
         return payload, f"{schema_ver}:{result.model_name}:{result.model_version}"

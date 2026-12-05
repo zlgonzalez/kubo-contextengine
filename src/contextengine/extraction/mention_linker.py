@@ -330,7 +330,23 @@ class MentionLinker:
                     )
                 if mention.attributes:
                     written_vertices[target_id] = target_v
-                surface_to_node[mention.surface_text.strip().lower()] = target_id
+                # Alias learning on confident auto-link (FR-025)
+                surf_norm = mention.surface_text.strip().lower()
+                if surf_norm and (target_id, surf_norm) not in self.store.aliases:
+                    learned_alias = {
+                        "node_id": target_id,
+                        "entity_type": target_v["entity_type"],
+                        "alias": mention.surface_text.strip(),
+                        "normalized_alias": surf_norm,
+                        "source": "confirmed_mention",
+                        "source_id": chunk.source_id,
+                        "source_item_id": chunk.source_item_id,
+                        "confidence": round(score, 4),
+                        "allowed_principals": list(chunk.allowed_principals),
+                    }
+                    self.store.aliases[(target_id, surf_norm)] = learned_alias
+                    written_aliases.append(learned_alias)
+                surface_to_node[surf_norm] = target_id
                 outcome.linked_entity_ids.append(target_id)
                 outcome.linked_cluster_ids.append(target_v["cluster_id"])
                 outcome.linked_entity_types.append(target_v["entity_type"])
@@ -582,7 +598,7 @@ class MentionLinker:
                 for nb in neighbors:
                     if nb in self.store.vertices:
                         cm.recompute_after_edge_removal(nb, nb)
-                        updated_neighbor_ids.add(nb)
+                        updated_neighbor_ids.update(cm.get_cluster_members(nb))
 
             deleted_node_set = set(deleted_nodes)
             deleted_alias_keys = [

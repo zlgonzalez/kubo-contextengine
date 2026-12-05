@@ -409,6 +409,7 @@ def sync_run(
             settings=settings,
             registry=reg,
         )
+        stack.callback(orch.close)
         summaries = orch.run_all(source_name=source)
         payload = [
             {
@@ -459,6 +460,7 @@ def sync_watch(
             settings=settings,
             registry=reg,
         )
+        stack.callback(orch.close)
         orch.watch(source_name=source, interval_seconds=interval)
 
 
@@ -482,8 +484,14 @@ def serve(
         if gateway is not None:
             stack.callback(gateway.close)
 
-        acl_sync = AclSyncManager(store)
-        verifier = OIDCVerifier(settings, principal_resolver=acl_sync.resolve_user_principals)
+        from contextengine.db.backend import PostgresBackedStore
+
+        if isinstance(store, PostgresBackedStore):
+            principal_resolver: Any = store.db.resolve_user_principals
+        else:
+            acl_sync = AclSyncManager(store)
+            principal_resolver = acl_sync.resolve_user_principals
+        verifier = OIDCVerifier(settings, principal_resolver=principal_resolver)
         service = QueryService(store, lancedb, settings=settings, gateway=gateway)
 
         if mcp == "stdio":
@@ -530,8 +538,13 @@ def serve_sql(
         typer.echo("Only --mcp stdio is supported for serve-sql", err=True)
         raise typer.Exit(code=2)
     settings = Settings()
+    verifier = OIDCVerifier(settings)
     service = LakehouseSQLService(settings)
-    server = LakehouseSQLMCPServer(service).build_fastmcp()
+    server = LakehouseSQLMCPServer(
+        service,
+        verifier=verifier,
+        require_auth=settings.env.lower() != "dev",
+    ).build_fastmcp()
     server.run()
 
 

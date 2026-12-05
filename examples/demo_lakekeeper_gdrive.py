@@ -578,6 +578,8 @@ def main() -> None:
     os.environ.setdefault("PG_RW_DSN", pg_rw)
     os.environ.setdefault("PG_RO_DSN", pg_ro)
     os.environ.setdefault("CONTEXTENGINE_ENV", "dev")
+    os.environ.setdefault("AWS_ACCESS_KEY_ID", "minioadmin")
+    os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
     user_email = args.user_email or os.environ.get("DEMO_USER_EMAIL", "")
     if not user_email:

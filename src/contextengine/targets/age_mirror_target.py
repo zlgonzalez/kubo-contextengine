@@ -30,8 +30,11 @@ class AgeMirrorTarget:
         pg_db: Any = None,
     ) -> None:
         self.store = store
-        self.age_client = age_client or AgeGraphClient()
         self._pg_db = pg_db or (store.db if isinstance(store, PostgresBackedStore) else None)
+        graph_name = getattr(getattr(self._pg_db, "settings", None), "age_graph_name", "context_graph")
+        self.age_client = age_client or (
+            store.age_client if isinstance(store, PostgresBackedStore) else AgeGraphClient(graph_name)
+        )
 
     def _persist_to_pg_and_age(
         self,
@@ -43,6 +46,15 @@ class AgeMirrorTarget:
         deleted_nodes: list[str],
     ) -> None:
         """Persist vertices, edges, aliases, and deletes atomically to PostgreSQL graph_mirror + Apache AGE."""
+        if isinstance(self.store, PostgresBackedStore) and self._pg_db is self.store.db:
+            self.store.persist_graph_batch(
+                vertices=written_vertices,
+                aliases=written_aliases,
+                edges=written_edges,
+                deleted_edges=deleted_edges,
+                deleted_nodes=deleted_nodes,
+            )
+            return
         if self._pg_db is None:
             return
         with self._pg_db.rw_connection() as conn, conn.transaction(), conn.cursor() as cur:
@@ -368,15 +380,21 @@ class AgeMirrorTarget:
                 if d["node_a_id"] == node_id or d.get("node_b_id") == node_id:
                     d["status"] = "invalidated"
 
+            updated_cluster_nodes: list[dict[str, Any]] = []
             if same_as_neighbors:
                 cm = ClusterManager(self.store)
+                updated_ids: set[str] = set()
                 for neighbor in same_as_neighbors:
                     if neighbor in self.store.vertices:
                         cm.recompute_after_edge_removal(neighbor, neighbor)
+                        updated_ids.update(cm.get_cluster_members(neighbor))
+                updated_cluster_nodes = [
+                    self.store.vertices[nid] for nid in updated_ids if nid in self.store.vertices
+                ]
 
             if _persist:
                 self._persist_to_pg_and_age(
-                    written_vertices=[],
+                    written_vertices=updated_cluster_nodes,
                     written_aliases=[],
                     written_edges=[],
                     deleted_edges=[],

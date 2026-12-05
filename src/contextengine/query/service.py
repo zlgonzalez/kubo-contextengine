@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 import uuid
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -18,7 +18,7 @@ from prometheus_client import Histogram as PromHistogram
 
 from contextengine.acl.auth import VerifiedPrincipal
 from contextengine.config import Settings
-from contextengine.db.backend import InMemoryStore
+from contextengine.db.backend import InMemoryStore, PostgresBackedStore
 from contextengine.gateway.client import AIGatewayClient, GatewayError
 from contextengine.linkage.clusters import ClusterManager
 from contextengine.linkage.sql_engine import jaro_winkler_similarity, trigram_similarity
@@ -116,12 +116,24 @@ class QueryService:
         self.registry = RegistryStore(store)
         self.clusters = ClusterManager(store)
         self._rate_lock = threading.Lock()
-        self._rate_windows: dict[str, deque[float]] = defaultdict(deque)
-        self._cache: dict[tuple[str, str], tuple[float, QueryEnvelope]] = {}
+        self._rate_windows: OrderedDict[str, deque[float]] = OrderedDict()
 
     def invalidate_cache(self) -> None:
         with self._rate_lock:
-            self._cache.clear()
+            self._rate_windows.clear()
+
+    def _scoped(self, principal: VerifiedPrincipal) -> QueryService:
+        """Return a per-request RLS-hydrated QueryService when backed by read-only PostgreSQL (BLAST-01)."""
+        if isinstance(self.store, PostgresBackedStore) and self.store.readonly:
+            snap = self.store.snapshot_for_principals(principal.principals)
+            scoped = QueryService(
+                snap, self.lancedb, settings=self.settings, gateway=self.gateway
+            )
+            scoped._rate_lock = self._rate_lock
+            scoped._rate_windows = self._rate_windows
+            scoped.store.audit_logs = self.store.audit_logs
+            return scoped
+        return self
 
     def _principals_set(self, principal: VerifiedPrincipal) -> set[str]:
         return set(principal.principals)
@@ -129,7 +141,14 @@ class QueryService:
     def _check_rate_limit(self, principal: VerifiedPrincipal) -> None:
         now = time.monotonic()
         with self._rate_lock:
-            win = self._rate_windows[principal.user_id]
+            win = self._rate_windows.get(principal.user_id)
+            if win is None:
+                while len(self._rate_windows) >= 1024:
+                    self._rate_windows.popitem(last=False)
+                win = deque()
+                self._rate_windows[principal.user_id] = win
+            else:
+                self._rate_windows.move_to_end(principal.user_id)
             while win and (now - win[0]) > 60.0:
                 win.popleft()
             if len(win) >= self.settings.query_rate_limit_per_min:
@@ -139,11 +158,6 @@ class QueryService:
                     hint="Wait briefly and retry with fewer requests per minute.",
                 )
             win.append(now)
-            # Periodically prune expired keys to avoid unbounded growth
-            if len(self._rate_windows) > 1024:
-                stale = [k for k, d in self._rate_windows.items() if not d or (now - d[-1]) > 60.0]
-                for k in stale:
-                    self._rate_windows.pop(k, None)
 
     def _freshness(self) -> dict[str, str]:
         with self.store.lock:
@@ -302,6 +316,9 @@ class QueryService:
 
     # --- Tool 1: describe_ontology ---
     def describe_ontology(self, *, principal: VerifiedPrincipal) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.describe_ontology(principal=principal)
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         active_et = self.registry.list_entity_types(status="active")
@@ -351,6 +368,19 @@ class QueryService:
         cursor: str | None = None,
         _internal: bool = False,
     ) -> QueryEnvelope:
+        if not _internal:
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.search_context(
+                    principal=principal,
+                    query=query,
+                    source_types=source_types,
+                    entity_type=entity_type,
+                    entity_ids=entity_ids,
+                    view=view,
+                    limit=limit,
+                    cursor=cursor,
+                )
         t0 = time.monotonic()
         if not _internal:
             self._check_rate_limit(principal)
@@ -372,14 +402,20 @@ class QueryService:
             except GatewayError:
                 warnings.append("AI gateway unavailable; fell back to full-text search only.")
 
-        # Pre-filter & expand caller-supplied entity_ids via caller-visible cluster members (SEC-09 / BLAST-03)
+        # Pre-filter & expand caller-supplied entity_ids via caller-visible cluster members (SEC-08/SEC-09)
         filtered_entity_ids: list[str] | None = None
         if entity_ids is not None:
             expanded: set[str] = set()
             for eid in entity_ids:
-                vis_members = self._visible_cluster_members(eid, principals)
-                if vis_members:
-                    expanded.update(vis_members if view == "resolved" else [eid])
+                if view == "raw":
+                    with self.store.lock:
+                        raw_v = self.store.vertices.get(eid)
+                    if raw_v is not None and self._visible_vertex(raw_v, principals):
+                        expanded.add(eid)
+                else:
+                    vis_members = self._visible_cluster_members(eid, principals)
+                    if vis_members:
+                        expanded.update(vis_members)
             filtered_entity_ids = sorted(expanded)
             if not filtered_entity_ids:
                 env = QueryEnvelope(
@@ -492,6 +528,18 @@ class QueryService:
         limit: int = 10,
         _internal: bool = False,
     ) -> QueryEnvelope:
+        if not _internal:
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.find_entities(
+                    principal=principal,
+                    query=query,
+                    entity_type=entity_type,
+                    key=key,
+                    filters=filters,
+                    view=view,
+                    limit=limit,
+                )
         t0 = time.monotonic()
         if not _internal:
             self._check_rate_limit(principal)
@@ -561,11 +609,12 @@ class QueryService:
             if eid in seen_ids:
                 continue
             seen_ids.add(eid)
-            visible_members = [
-                self.store.vertices[nid]
-                for nid in visible_member_ids
-                if nid in self.store.vertices
-            ]
+            with self.store.lock:
+                visible_members = [
+                    self.store.vertices[nid]
+                    for nid in visible_member_ids
+                    if nid in self.store.vertices
+                ]
             member_id_set = {m["node_id"] for m in visible_members}
             aliases = sorted(
                 {
@@ -627,6 +676,14 @@ class QueryService:
         view: str = "resolved",
         mentions_limit: int = 10,
     ) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.get_entity(
+                principal=principal,
+                entity_id=entity_id,
+                view=view,
+                mentions_limit=mentions_limit,
+            )
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         self._validate_view(view)
@@ -736,6 +793,19 @@ class QueryService:
         limit: int = 25,
         _internal: bool = False,
     ) -> QueryEnvelope:
+        if not _internal:
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.neighbors(
+                    principal=principal,
+                    entity_id=entity_id,
+                    relationship_types=relationship_types,
+                    direction=direction,
+                    include_mentions=include_mentions,
+                    max_hops=max_hops,
+                    view=view,
+                    limit=limit,
+                )
         t0 = time.monotonic()
         if not _internal:
             self._check_rate_limit(principal)
@@ -884,6 +954,18 @@ class QueryService:
         view: str = "resolved",
         limit: int = 5,
     ) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.find_paths(
+                principal=principal,
+                from_entity_id=from_entity_id,
+                to_entity_id=to_entity_id,
+                relationship_types=relationship_types,
+                include_mentions=include_mentions,
+                max_hops=max_hops,
+                view=view,
+                limit=limit,
+            )
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         self._validate_view(view)
@@ -973,6 +1055,16 @@ class QueryService:
         max_hops: int = 2,
         token_budget: int = 4000,
     ) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.get_context(
+                principal=principal,
+                question=question,
+                seed_entity_ids=seed_entity_ids,
+                view=view,
+                max_hops=max_hops,
+                token_budget=token_budget,
+            )
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         self._validate_view(view)
@@ -1078,6 +1170,16 @@ class QueryService:
         limit: int = 50,
         raw_query: str | None = None,
     ) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.run_graph_query(
+                principal=principal,
+                template=template,
+                params=params,
+                view=view,
+                limit=limit,
+                raw_query=raw_query,
+            )
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         self._validate_view(view)
@@ -1180,17 +1282,34 @@ class QueryService:
         target_id: str,
         target_kind: str,
     ) -> QueryEnvelope:
+        scoped = self._scoped(principal)
+        if scoped is not self:
+            return scoped.explain_provenance(
+                principal=principal,
+                target_id=target_id,
+                target_kind=target_kind,
+            )
         t0 = time.monotonic()
         self._check_rate_limit(principal)
         principals = self._principals_set(principal)
 
+        if target_kind not in {"entity", "edge", "mention", "chunk"}:
+            raise QueryError(
+                "INVALID_QUERY",
+                f"Invalid target_kind {target_kind!r}",
+                hint="target_kind must be one of: entity, edge, mention, chunk",
+            )
+
         data: dict[str, Any] = {}
         if target_kind == "entity":
-            v = self.store.vertices.get(target_id)
+            with self.store.lock:
+                v = self.store.vertices.get(target_id)
             if v is not None and self._visible_vertex(v, principals):
                 data = {
                     "origin": v["origin"],
+                    "source_system": v.get("source_system"),
                     "source_item": v["source_item_id"],
+                    "source_item_id": v["source_item_id"],
                     "rule_ref": v.get("mapping_id") or v.get("extraction_version"),
                     "scores": {},
                     "span": None,
@@ -1198,10 +1317,14 @@ class QueryService:
                     "decided_at": v["updated_at"],
                 }
         elif target_kind == "edge":
-            e = self.store.edges.get(target_id)
-            if e is not None and self._visible_edge(e, principals):
-                dec_id = e.get("decision_id")
+            with self.store.lock:
+                e = self.store.edges.get(target_id)
+                dec_id = e.get("decision_id") if e is not None else None
                 dec = self.store.decisions.get(dec_id) if isinstance(dec_id, str) else None
+            if e is not None and self._visible_edge(e, principals):
+                decided_by = dec["decided_by"] if dec else e["origin"]
+                if isinstance(decided_by, str) and decided_by.startswith("human:"):
+                    decided_by = "human"
                 data = {
                     "origin": e["origin"],
                     "source_item": e.get("source_item_id"),
@@ -1210,7 +1333,7 @@ class QueryService:
                     "span": [e["properties"].get("span_start"), e["properties"].get("span_end")]
                     if "span_start" in e.get("properties", {})
                     else None,
-                    "decided_by": dec["decided_by"] if dec else e["origin"],
+                    "decided_by": decided_by,
                     "decided_at": dec["decided_at"] if dec else e["updated_at"],
                 }
         elif target_kind == "mention":

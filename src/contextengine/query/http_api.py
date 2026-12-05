@@ -143,8 +143,22 @@ def create_http_app(
         return verifier.verify_bearer_header(authorization)
 
     @app.get("/healthz")
-    async def healthz() -> dict[str, str]:
-        return {"status": "ok"}
+    async def healthz() -> JSONResponse:
+        checks: dict[str, str] = {"store": "ok", "lancedb": "ok"}
+        pg_db = getattr(service.store, "db", None)
+        if pg_db is not None and hasattr(pg_db, "ro_connection"):
+            try:
+                import anyio
+
+                def _probe_pg() -> None:
+                    with pg_db.ro_connection() as conn, conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+
+                await anyio.to_thread.run_sync(_probe_pg)
+            except Exception:
+                checks["store"] = "error"
+                return JSONResponse(status_code=503, content={"status": "degraded", "checks": checks})
+        return JSONResponse(status_code=200, content={"status": "ok", "checks": checks})
 
     @app.get("/metrics")
     async def metrics(authorization: str | None = Header(default=None)) -> Response:
@@ -177,6 +191,11 @@ def create_http_app(
         mentions_limit: int = 10,
         principal: VerifiedPrincipal = Depends(require_principal),
     ) -> dict[str, Any]:
+        if mentions_limit < 1 or mentions_limit > 100:
+            raise QueryError(
+                "INVALID_QUERY",
+                f"mentions_limit={mentions_limit} must be between 1 and 100",
+            )
         return service.get_entity(
             principal=principal, entity_id=entity_id, view=view, mentions_limit=mentions_limit
         ).to_dict()

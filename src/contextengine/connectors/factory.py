@@ -20,6 +20,11 @@ def _resolve_secret_ref(val: Any) -> str | None:
         return None
     if s.startswith("env://"):
         return os.environ.get(s.split("://", 1)[1])
+    if s.startswith(("vault://", "secret://")):
+        raise RuntimeError(
+            f"Secret backend for {s.split('://', 1)[0]}:// references is not configured; "
+            "use env:// or inject credentials via external secret manager."
+        )
     return s
 
 

@@ -124,7 +124,7 @@ class OIDCVerifier:
             if "@" in email:
                 domain = email.split("@", 1)[1]
                 allowed = {d.strip().lower() for d in self.settings.oidc_allowed_domains if d.strip()}
-                if not allowed or domain in allowed:
+                if domain in allowed or (not allowed and self.settings.env.lower() == "dev"):
                     principals.add(self._sanitize_principal(f"domain:{domain}"))
 
         raw_groups = claims.get("groups")
@@ -135,7 +135,10 @@ class OIDCVerifier:
                     principals.add(norm_grp if norm_grp.startswith("group:") else f"group:{norm_grp}")
 
         if self._principal_resolver is not None:
-            resolved_extra = self._principal_resolver(email or sub)
+            try:
+                resolved_extra = self._principal_resolver(sub, email)
+            except TypeError:
+                resolved_extra = self._principal_resolver(email or sub)
             if resolved_extra:
                 for p in resolved_extra:
                     principals.add(self._sanitize_principal(str(p)))

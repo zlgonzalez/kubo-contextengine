@@ -79,8 +79,21 @@ class AgeGraphClient:
                     cursor.execute("SELECT ag_catalog.create_vlabel(%s, %s)", (self.graph_name, safe_label))
             except Exception as exc:
                 sqlstate = getattr(exc, "sqlstate", None)
-                if sqlstate != "42P07" and "already exists" not in str(exc).lower():
+                if sqlstate not in {"42P07", "23505", "42710"} and "already exists" not in str(exc).lower():
                     raise
+        # Create functional B-tree index on node_id property to avoid O(N) scans on MERGE/MATCH (DBA-01)
+        idx_name = f"idx_{self.graph_name}_{safe_label.lower()}_node_id"[:63]
+        try:
+            with cursor.connection.transaction():
+                cursor.execute(
+                    f'CREATE INDEX IF NOT EXISTS "{idx_name}" '
+                    f'ON "{self.graph_name}"."{safe_label}" '
+                    "USING BTREE (ag_catalog.agtype_access_operator(VARIADIC ARRAY[properties, '\"node_id\"'::agtype]))"
+                )
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
+                raise
 
     def ensure_elabel(self, cursor: Any, label: str) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="edge label")
@@ -100,8 +113,21 @@ class AgeGraphClient:
                     cursor.execute("SELECT ag_catalog.create_elabel(%s, %s)", (self.graph_name, safe_label))
             except Exception as exc:
                 sqlstate = getattr(exc, "sqlstate", None)
-                if sqlstate != "42P07" and "already exists" not in str(exc).lower():
+                if sqlstate not in {"42P07", "23505", "42710"} and "already exists" not in str(exc).lower():
                     raise
+        # Create functional B-tree index on edge_id property to avoid O(N) scans on MERGE/DELETE (DBA-01)
+        idx_name = f"idx_{self.graph_name}_{safe_label.lower()}_edge_id"[:63]
+        try:
+            with cursor.connection.transaction():
+                cursor.execute(
+                    f'CREATE INDEX IF NOT EXISTS "{idx_name}" '
+                    f'ON "{self.graph_name}"."{safe_label}" '
+                    "USING BTREE (ag_catalog.agtype_access_operator(VARIADIC ARRAY[properties, '\"edge_id\"'::agtype]))"
+                )
+        except Exception as exc:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
+                raise
 
     def execute_cypher(
         self,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -102,17 +103,18 @@ class PostgresDatabase:
             assert self.settings.pg_rw_dsn is not None
             self._diagnose_pool_timeout(self.settings.pg_rw_dsn.get_secret_value(), exc)
             raise
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
+            yield conn
+        except BaseException:
+            exc_info = sys.exc_info()
             try:
-                yield conn
-            except BaseException:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
-            conn_cm.__exit__(None, None, None)
+            conn_cm.__exit__(*exc_info)
 
     @contextmanager
     def ro_connection(
@@ -130,27 +132,35 @@ class PostgresDatabase:
             assert self.settings.pg_ro_dsn is not None
             self._diagnose_pool_timeout(self.settings.pg_ro_dsn.get_secret_value(), exc)
             raise
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
+            with conn.transaction():
+                if repeatable_read:
+                    with conn.cursor() as cur:
+                        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                if principals is not None:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT acl.set_request_principals(%s::text[])",
+                            (sorted(set(principals)),),
+                        )
+                yield conn
+        except BaseException:
+            exc_info = sys.exc_info()
             try:
-                with conn.transaction():
-                    if repeatable_read:
-                        with conn.cursor() as cur:
-                            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                    if principals is not None:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                "SELECT acl.set_request_principals(%s::text[])",
-                                (sorted(set(principals)),),
-                            )
-                    yield conn
-            except BaseException:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                raise
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
-            conn_cm.__exit__(None, None, None)
+            conn_cm.__exit__(*exc_info)
+
+    def resolve_user_principals(self, sub: str, email: str | None = None) -> list[str]:
+        """Resolve additional group principals via PostgreSQL SECURITY DEFINER function acl.resolve_user_principals."""
+        with self.ro_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT acl.resolve_user_principals(%s, %s)", (sub, email))
+            row = cur.fetchone()
+            return list(row[0] or []) if row else []
 
     def run_migrations(self, migrations_dir: Path | None = None) -> list[str]:
         """Apply ordered SQL migrations idempotently under a PostgreSQL advisory lock."""
@@ -189,42 +199,37 @@ class PostgresDatabase:
                         )
                         applied.append(sql_file.name)
 
-        # Execute non-transactional migrations (e.g., CREATE INDEX CONCURRENTLY) under session advisory lock
+        # Execute non-transactional migrations on a dedicated autocommit connection outside the pool (SYS-H4)
         if no_tx_files:
-            with self.rw_connection() as conn:
-                conn.autocommit = True
-                try:
-                    with conn.cursor() as cur:
-                        locked = False
-                        try:
-                            cur.execute("SET lock_timeout = '60s'")
-                            cur.execute("SET statement_timeout = '0'")
-                            cur.execute("SELECT pg_advisory_lock(728391041)")
-                            locked = True
-                            for sql_file in no_tx_files:
-                                cur.execute(sql_file.read_text(encoding="utf-8"))
-                                cur.execute(
-                                    "INSERT INTO public.contextengine_schema_migrations (filename) "
-                                    "VALUES (%s) ON CONFLICT DO NOTHING",
-                                    (sql_file.name,),
-                                )
-                                applied.append(sql_file.name)
-                        finally:
-                            if locked:
-                                try:
-                                    cur.execute("SELECT pg_advisory_unlock(728391041)")
-                                except Exception:
-                                    pass
+            import psycopg
+
+            assert self.settings.pg_rw_dsn is not None
+            with psycopg.connect(self.settings.pg_rw_dsn.get_secret_value(), autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    locked = False
+                    try:
+                        cur.execute("SET lock_timeout = '60s'")
+                        cur.execute("SET statement_timeout = '0'")
+                        cur.execute("SELECT pg_advisory_lock(728391041)")
+                        locked = True
+                        cur.execute("SELECT filename FROM public.contextengine_schema_migrations")
+                        already_now = {row[0] for row in cur.fetchall()}
+                        for sql_file in no_tx_files:
+                            if sql_file.name in already_now:
+                                continue
+                            cur.execute(sql_file.read_text(encoding="utf-8"))
+                            cur.execute(
+                                "INSERT INTO public.contextengine_schema_migrations (filename) "
+                                "VALUES (%s) ON CONFLICT DO NOTHING",
+                                (sql_file.name,),
+                            )
+                            applied.append(sql_file.name)
+                    finally:
+                        if locked:
                             try:
-                                cur.execute("RESET lock_timeout")
-                                cur.execute("RESET statement_timeout")
+                                cur.execute("SELECT pg_advisory_unlock(728391041)")
                             except Exception:
                                 pass
-                finally:
-                    try:
-                        conn.autocommit = False
-                    except Exception:
-                        pass
 
         return applied
 

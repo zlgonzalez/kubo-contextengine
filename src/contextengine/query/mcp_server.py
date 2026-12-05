@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import OrderedDict
 from collections.abc import MutableMapping
 from contextvars import ContextVar
 from typing import Any
@@ -26,7 +27,7 @@ class MCPAuthMiddleware:
         self.app = app
         self.verifier = verifier
         self._session_lock = threading.Lock()
-        self._session_owners: dict[str, str] = {}
+        self._session_owners: OrderedDict[str, str] = OrderedDict()
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
@@ -44,7 +45,12 @@ class MCPAuthMiddleware:
         session_headers = [
             v.decode("latin-1").strip() for k, v in raw_headers if k.lower() == b"mcp-session-id"
         ]
-        session_id = session_headers[0] if len(session_headers) == 1 and session_headers[0] else None
+        if len(session_headers) > 1:
+            await self._reject(
+                scope_type, send, 400, "INVALID_REQUEST", "Duplicate Mcp-Session-Id header"
+            )
+            return
+        session_id = session_headers[0] if session_headers and session_headers[0] else None
 
         auth_header = auth_headers[0] if len(auth_headers) == 1 else None
         try:
@@ -54,31 +60,56 @@ class MCPAuthMiddleware:
                 self.verifier.verify_bearer_header, auth_header
             )
         except AuthError:
-            if scope_type == "websocket":
-                await send({"type": "websocket.close", "code": 4401})
-                return
-            await self._send_json_error(send, 401, "FORBIDDEN", "Invalid or missing Bearer token", www_auth=True)
+            await self._reject(
+                scope_type, send, 401, "FORBIDDEN", "Invalid or missing Bearer token", www_auth=True
+            )
             return
 
-        # Enforce mcp-session-id owner binding so another user cannot hijack a stateful MCP session (SYS-C1)
+        # Enforce mcp-session-id owner binding without awaiting inside _session_lock (SYS-C1/SEC-03)
         if session_id is not None:
+            mismatch = False
             with self._session_lock:
                 owner = self._session_owners.get(session_id)
                 if owner is None:
-                    if len(self._session_owners) > 4096:
-                        self._session_owners.clear()
+                    while len(self._session_owners) >= 4096:
+                        self._session_owners.popitem(last=False)
                     self._session_owners[session_id] = principal.user_id
                 elif owner != principal.user_id:
-                    await self._send_json_error(
-                        send, 403, "FORBIDDEN", "MCP session belongs to a different principal"
-                    )
-                    return
+                    mismatch = True
+                else:
+                    self._session_owners.move_to_end(session_id)
+            if mismatch:
+                await self._reject(
+                    scope_type,
+                    send,
+                    403,
+                    "FORBIDDEN",
+                    "MCP session belongs to a different principal",
+                )
+                return
 
         token = _REQUEST_PRINCIPAL.set(principal)
         try:
             await self.app(scope, receive, send)
         finally:
             _REQUEST_PRINCIPAL.reset(token)
+
+    @classmethod
+    async def _reject(
+        cls,
+        scope_type: str,
+        send: Any,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        www_auth: bool = False,
+    ) -> None:
+        if scope_type == "websocket":
+            ws_code = 4401 if status == 401 else 4403 if status == 403 else 4400
+            await send({"type": "websocket.close", "code": ws_code})
+            return
+        await cls._send_json_error(send, status, code, message, www_auth=www_auth)
 
     @staticmethod
     async def _send_json_error(
@@ -148,8 +179,12 @@ class ContextEngineMCPServer:
         principal: VerifiedPrincipal | None = None,
         bearer_token: str | None = None,
     ) -> dict[str, Any]:
-        # Strip any private/internal kwargs from untrusted MCP tool arguments
-        safe_args = {k: v for k, v in arguments.items() if not str(k).startswith("_")}
+        # Strip private/internal kwargs and reserved 'principal' from untrusted MCP tool arguments
+        safe_args = {
+            k: v
+            for k, v in arguments.items()
+            if not str(k).startswith("_") and k != "principal"
+        }
         try:
             p = self._resolve_principal(principal=principal, bearer_token=bearer_token)
         except AuthError as exc:

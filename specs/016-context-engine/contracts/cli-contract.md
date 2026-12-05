@@ -73,8 +73,9 @@
 - `status` (per-source last sync, watermark, pending extraction/linkage lag)
 - `watch [--interval 60s]`
 
-### 8. `kubo-ctx serve` & `kubo-ctx query`
+### 8. `kubo-ctx serve`, `kubo-ctx serve-sql` & `kubo-ctx query`
 - `serve [--mcp stdio|http] [--api] [--host 0.0.0.0] [--port 8080]`
+- `serve-sql [--mcp stdio]` — starts the separate read-only Lakehouse SQL MCP server (`kubo-lakehouse-sql`) over Lakekeeper Apache Iceberg tables (`list_lakehouse_tables`, `describe_lakehouse_table`, `run_lakehouse_sql`) with OIDC auth, read-only SQLite authorizer + timeout guardrails, and optional table ACLs so agents can query unmapped relational columns alongside Context Engine graph/LanceDB context.
 - `query ontology [--as <principal>] [--json]`
 - `query search <text> [--source-type ...] [--entity-id ...] [--view raw|resolved] [--as <principal>] [--json]`
 - `query entities [--type ...] [--query ...] [--view raw|resolved] [--as <principal>] [--json]`

@@ -24,7 +24,7 @@ from contextengine.registry.models import (
 _SENSITIVE_KEY_TOKENS = ("password", "passwd", "secret", "token", "apikey", "privatekey", "credential", "auth")
 _ALLOWED_SECRET_REF_PREFIXES = ("env://", "vault://", "secret://")
 _SECRET_VALUE_RE = re.compile(
-    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,})"
+    r"(-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:AKIA|ASIA)[0-9A-Z]{16}|sk-(?:or-v1-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|ghp_[0-9A-Za-z]{36})"
 )
 
 

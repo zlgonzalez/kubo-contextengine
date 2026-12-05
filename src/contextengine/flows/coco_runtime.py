@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +61,18 @@ class CocoIndexFlowOrchestrator:
         self.env = cocoindex.Environment(cocoindex.Settings(db_path=db_path))
         self._apps: dict[str, tuple[Any, dict[str, Any]]] = {}
 
+    def close(self) -> None:
+        """Close the CocoIndex LMDB environment and background event loop thread (SYS-H2)."""
+        close_fn = getattr(self.env, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> CocoIndexFlowOrchestrator:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def run_source(self, source_name: str) -> CocoFlowSummary:
         """Execute the source-family-specific CocoIndex incremental flow for a single source."""
         connector = self.sources.get(source_name)
@@ -110,10 +123,19 @@ class CocoIndexFlowOrchestrator:
             summaries.append(self.run_source(name))
         return summaries
 
-    def watch(self, *, source_name: str | None = None, interval_seconds: float = 30.0, max_cycles: int | None = None) -> None:
+    def watch(
+        self,
+        *,
+        source_name: str | None = None,
+        interval_seconds: float = 30.0,
+        max_cycles: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         """Continuously run CocoIndex incremental updates on a polling interval."""
         cycles = 0
-        while max_cycles is None or cycles < max_cycles:
+        while (max_cycles is None or cycles < max_cycles) and not (
+            stop_event is not None and stop_event.is_set()
+        ):
             summaries = self.run_all(source_name=source_name)
             for s in summaries:
                 logger.info(
@@ -126,4 +148,8 @@ class CocoIndexFlowOrchestrator:
                 )
             cycles += 1
             if max_cycles is None or cycles < max_cycles:
-                time.sleep(interval_seconds)
+                if stop_event is not None:
+                    if stop_event.wait(interval_seconds):
+                        break
+                else:
+                    time.sleep(interval_seconds)

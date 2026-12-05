@@ -200,7 +200,7 @@ def test_mention_linker_persists_generic_entities_edges_and_mentions_to_pg_and_a
     alias_inserts = [
         params for sql, params in fake_db.executed if "INSERT INTO graph_mirror.alias" in sql
     ]
-    assert {p[1] for p in alias_inserts} == {"Person", "Runbook", "Incident"}
+    assert {p[1] for p in alias_inserts} == {"Customer", "Person", "Runbook", "Incident"}
 
     edge_inserts = [
         params for sql, params in fake_db.executed if "INSERT INTO graph_mirror.edge" in sql
@@ -211,10 +211,11 @@ def test_mention_linker_persists_generic_entities_edges_and_mentions_to_pg_and_a
         params for sql, params in fake_db.executed if "INSERT INTO extraction.mention" in sql
     ]
     assert len(mention_inserts) == 5
-    assert {p[11] for p in mention_inserts} == {"linked", "new_entity", "review"}
-    # Every mention (including review & linked) must carry allowed_principals for RLS
+    assert {p[12] for p in mention_inserts} == {"linked", "new_entity", "review"}
+    # Every mention (including review & linked) must carry source_id and allowed_principals for RLS
     for p in mention_inserts:
-        assert p[14] == ["user:alice@example.com"]
+        assert p[2] == chunk.source_id
+        assert p[15] == ["user:alice@example.com"]
 
     # Verify Apache AGE dynamic label creation + MERGE for all custom entity & edge types
     vlabel_creates = [

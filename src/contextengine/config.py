@@ -75,10 +75,12 @@ class Settings(BaseSettings):
     query_rate_limit_per_min: int = Field(default=120, ge=1, le=10000, alias="QUERY_RATE_LIMIT_PER_MIN")
     query_allow_raw_cypher: bool = Field(default=False, alias="QUERY_ALLOW_RAW_CYPHER")
     metrics_auth_required: bool = Field(default=False, alias="METRICS_AUTH_REQUIRED")
+    allow_insecure_internal_http: bool = Field(default=False, alias="ALLOW_INSECURE_INTERNAL_HTTP")
 
     @model_validator(mode="after")
     def validate_remote_tls(self) -> Settings:
         """Enforce HTTPS on non-local endpoints and SSL on remote PostgreSQL DSNs (HYG-03)."""
+        is_dev = self.env.lower() == "dev"
         for field_name in ("ai_gateway_base_url", "oidc_jwks_url", "lakekeeper_uri", "s3_endpoint"):
             url = getattr(self, field_name)
             if not url:
@@ -87,7 +89,8 @@ class Settings(BaseSettings):
             scheme = parsed.scheme.lower()
             if scheme not in {"http", "https"}:
                 raise ValueError(f"{field_name} must use http:// or https:// scheme")
-            if scheme == "http" and not _is_loopback_or_internal(parsed.hostname):
+            host_ok = _is_loopback_or_internal(parsed.hostname) if (is_dev or self.allow_insecure_internal_http) else (parsed.hostname in {"localhost", "127.0.0.1", "::1"})
+            if scheme == "http" and not host_ok:
                 raise ValueError(f"{field_name} must use https:// for non-local endpoints (got {url!r})")
 
         if self.env.lower() != "dev":
