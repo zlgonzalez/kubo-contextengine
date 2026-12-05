@@ -57,7 +57,24 @@ from contextengine.registry.models import (
 from contextengine.registry.store import RegistryStore
 from contextengine.targets.lancedb_target import LanceDBTarget
 
-SAMPLE_DOC_PATH = Path(__file__).resolve().parent / "sample_acme_renewal_notes.md"
+SAMPLE_DOCS: list[tuple[str, str, Path]] = [
+    (
+        "demo-doc-acme-q4",
+        "Acme Corp Q4 Executive Renewal Notes",
+        Path(__file__).resolve().parent / "sample_acme_renewal_notes.md",
+    ),
+    (
+        "demo-doc-initech-esc",
+        "Initech LLC Executive Escalation & Churn Risk Notes",
+        Path(__file__).resolve().parent / "sample_initech_escalation_notes.md",
+    ),
+    (
+        "demo-doc-globex-qbr",
+        "Globex Inc Q4 QBR & Upgrade Notes",
+        Path(__file__).resolve().parent / "sample_globex_qbr_notes.md",
+    ),
+]
+SAMPLE_DOC_PATH = SAMPLE_DOCS[0][2]
 FOLDER_URL_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
 
 
@@ -100,7 +117,12 @@ class LocalDemoGateway:
             ("Acme Corp", "Customer"),
             ("Acme", "Customer"),
             ("Globex Inc", "Customer"),
+            ("Globex", "Customer"),
+            ("Initech LLC", "Customer"),
+            ("Initech", "Customer"),
             ("Jane Doe", "Person"),
+            ("Marcus Vance", "Person"),
+            ("Priya Nair", "Person"),
         ]:
             idx = prompt.find(surface)
             if idx >= 0:
@@ -114,18 +136,23 @@ class LocalDemoGateway:
                     )
                 )
 
-        if "Jane Doe" in prompt and ("Acme Corp" in prompt or "Acme" in prompt):
-            obj = "Acme Corp" if "Acme Corp" in prompt else "Acme"
-            rels.append(
-                ExtractedRelationship(
-                    subject="Jane Doe",
-                    predicate="MANAGES",
-                    object=obj,
-                    confidence=0.93,
-                    span_start=0,
-                    span_end=min(len(prompt), 120),
+        for mgr, cust_full, cust_short in [
+            ("Jane Doe", "Acme Corp", "Acme"),
+            ("Marcus Vance", "Initech LLC", "Initech"),
+            ("Priya Nair", "Globex Inc", "Globex"),
+        ]:
+            if mgr in prompt and (cust_full in prompt or cust_short in prompt):
+                obj = cust_full if cust_full in prompt else cust_short
+                rels.append(
+                    ExtractedRelationship(
+                        subject=mgr,
+                        predicate="MANAGES",
+                        object=obj,
+                        confidence=0.93,
+                        span_start=0,
+                        span_end=min(len(prompt), 120),
+                    )
                 )
-            )
 
         return StructuredResult(
             payload=ExtractionPayload(mentions=mentions, relationships=rels),
@@ -135,29 +162,38 @@ class LocalDemoGateway:
 
 
 class LocalSampleDocConnector:
-    """Reads examples/sample_acme_renewal_notes.md as a Google Doc UnstructuredItem."""
+    """Reads all bundled sample Google Docs (Acme, Initech, Globex) as UnstructuredItems."""
 
-    def __init__(self, source_name: str, user_email: str, doc_path: Path = SAMPLE_DOC_PATH) -> None:
+    def __init__(
+        self,
+        source_name: str,
+        user_email: str,
+        docs: list[tuple[str, str, Path]] | None = None,
+    ) -> None:
         self.source_name = source_name
         self.user_email = user_email
-        self.doc_path = doc_path
+        self.docs = docs or SAMPLE_DOCS
 
     def fetch_items(self, watermark: str | None = None) -> tuple[list[UnstructuredItem], str]:
         if watermark == "local-v1":
             return [], "local-v1"
-        item = parse_drive_doc(
-            source_name=self.source_name,
-            file_meta={
-                "id": "demo-doc-acme-q4",
-                "name": "Acme Corp Q4 Executive Renewal Notes",
-                "webViewLink": "https://docs.google.com/document/d/demo-doc-acme-q4",
-                "owners": [{"emailAddress": self.user_email}],
-                "modifiedTime": "2026-12-01T00:00:00Z",
-            },
-            markdown_text=self.doc_path.read_text(encoding="utf-8"),
-            permissions=[{"type": "user", "emailAddress": self.user_email, "role": "reader"}],
-        )
-        return [item], "local-v1"
+        items: list[UnstructuredItem] = []
+        for doc_id, title, path in self.docs:
+            items.append(
+                parse_drive_doc(
+                    source_name=self.source_name,
+                    file_meta={
+                        "id": doc_id,
+                        "name": title,
+                        "webViewLink": f"https://docs.google.com/document/d/{doc_id}",
+                        "owners": [{"emailAddress": self.user_email}],
+                        "modifiedTime": "2026-12-01T00:00:00Z",
+                    },
+                    markdown_text=path.read_text(encoding="utf-8"),
+                    permissions=[{"type": "user", "emailAddress": self.user_email, "role": "reader"}],
+                )
+            )
+        return items, "local-v1"
 
 
 def _extract_folder_id(raw: str) -> str:
@@ -176,7 +212,8 @@ def _setup_google_drive_connector(
 ) -> tuple[Any, str]:
     """Prompt for live Google Drive credentials & folder ID, or fall back to bundled sample doc."""
     if args.local_doc:
-        print(f"Using bundled sample Google Doc: {SAMPLE_DOC_PATH}")
+        names = ", ".join(p.name for _, _, p in SAMPLE_DOCS)
+        print(f"Using {len(SAMPLE_DOCS)} bundled sample Google Docs: {names}")
         return LocalSampleDocConnector("gdrive_notes", user_email), "local-sample-doc"
 
     creds_path = args.google_creds or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
@@ -186,10 +223,11 @@ def _setup_google_drive_connector(
     if not args.no_interactive and (not creds_path or not folder_id):
         print("\n=== Google Drive Connectivity Setup ===")
         print("1) Live Google Drive (Service Account or OAuth2 authorized-user JSON)")
-        print("2) Bundled local sample Google Doc (no Google credentials required)")
+        print(f"2) Bundled local sample Google Docs ({len(SAMPLE_DOCS)} accounts, no credentials required)")
         choice = _prompt("Select mode (1 or 2)", "1" if creds_path else "2")
         if choice == "2":
-            print(f"Using bundled sample Google Doc: {SAMPLE_DOC_PATH}")
+            names = ", ".join(p.name for _, _, p in SAMPLE_DOCS)
+            print(f"Using {len(SAMPLE_DOCS)} bundled sample Google Docs: {names}")
             return LocalSampleDocConnector("gdrive_notes", user_email), "local-sample-doc"
 
         creds_path = _prompt(
