@@ -255,7 +255,7 @@ class QueryService:
             "error_code": error_code,
             "created_at": datetime.now(UTC).isoformat(),
         }
-        with self.store.lock:
+        with self._audit_lock:
             self.store.audit_logs.append(audit_entry)
         logger.info(json.dumps({"event": "query_audit", **audit_entry}, sort_keys=True))
         QUERY_REQUESTS.labels(tool=tool_name, status="error" if error_code else "ok").inc()
@@ -317,11 +317,14 @@ class QueryService:
         }
 
     # --- Tool 1: describe_ontology ---
-    def describe_ontology(self, *, principal: VerifiedPrincipal) -> QueryEnvelope:
-        self._check_rate_limit(principal)
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.describe_ontology(principal=principal)
+    def describe_ontology(
+        self, *, principal: VerifiedPrincipal, _scoped_done: bool = False
+    ) -> QueryEnvelope:
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.describe_ontology(principal=principal, _scoped_done=True)
         t0 = time.monotonic()
         active_et = self.registry.list_entity_types(status="active")
         active_rt = self.registry.list_relationship_types(status="active")
@@ -369,8 +372,9 @@ class QueryService:
         limit: int = 10,
         cursor: str | None = None,
         _internal: bool = False,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        if not _internal:
+        if not _internal and not _scoped_done:
             self._check_rate_limit(principal)
             scoped = self._scoped(principal)
             if scoped is not self:
@@ -386,7 +390,8 @@ class QueryService:
                     view=view,
                     limit=limit,
                     cursor=cursor,
-                    _internal=True,
+                    _internal=_internal,
+                    _scoped_done=True,
                 )
         t0 = time.monotonic()
         self._validate_view(view)
@@ -443,7 +448,11 @@ class QueryService:
                     )
                 return env
 
-        offset = int(cursor) if (cursor and cursor.isdigit()) else 0
+        offset = 0
+        if cursor is not None and cursor != "":
+            if not cursor.isdigit() or int(cursor) > 500:
+                raise QueryError("INVALID_QUERY", "cursor must be a non-negative integer <= 500")
+            offset = int(cursor)
         hits = self.lancedb.hybrid_search(
             query_text=query,
             query_vector=q_vec,
@@ -532,8 +541,9 @@ class QueryService:
         view: str = "resolved",
         limit: int = 10,
         _internal: bool = False,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        if not _internal:
+        if not _internal and not _scoped_done:
             self._check_rate_limit(principal)
             scoped = self._scoped(principal)
             if scoped is not self:
@@ -545,7 +555,8 @@ class QueryService:
                     filters=filters,
                     view=view,
                     limit=limit,
-                    _internal=True,
+                    _internal=_internal,
+                    _scoped_done=True,
                 )
         t0 = time.monotonic()
         self._validate_view(view)
@@ -680,17 +691,20 @@ class QueryService:
         entity_id: str,
         view: str = "resolved",
         mentions_limit: int = 10,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.get_entity(
-                principal=principal,
-                entity_id=entity_id,
-                view=view,
-                mentions_limit=mentions_limit,
-            )
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.get_entity(
+                    principal=principal,
+                    entity_id=entity_id,
+                    view=view,
+                    mentions_limit=mentions_limit,
+                    _scoped_done=True,
+                )
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         self._validate_view(view)
         principals = self._principals_set(principal)
         capped_m = min(max(1, mentions_limit), 50)
@@ -797,8 +811,10 @@ class QueryService:
         view: str = "resolved",
         limit: int = 25,
         _internal: bool = False,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        if not _internal:
+        if not _internal and not _scoped_done:
+            self._check_rate_limit(principal)
             scoped = self._scoped(principal)
             if scoped is not self:
                 return scoped.neighbors(
@@ -810,10 +826,10 @@ class QueryService:
                     max_hops=max_hops,
                     view=view,
                     limit=limit,
+                    _internal=_internal,
+                    _scoped_done=True,
                 )
         t0 = time.monotonic()
-        if not _internal:
-            self._check_rate_limit(principal)
         self._validate_view(view)
         if max_hops > self.settings.query_max_hops:
             raise QueryError(
@@ -958,21 +974,24 @@ class QueryService:
         max_hops: int = 3,
         view: str = "resolved",
         limit: int = 5,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.find_paths(
-                principal=principal,
-                from_entity_id=from_entity_id,
-                to_entity_id=to_entity_id,
-                relationship_types=relationship_types,
-                include_mentions=include_mentions,
-                max_hops=max_hops,
-                view=view,
-                limit=limit,
-            )
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.find_paths(
+                    principal=principal,
+                    from_entity_id=from_entity_id,
+                    to_entity_id=to_entity_id,
+                    relationship_types=relationship_types,
+                    include_mentions=include_mentions,
+                    max_hops=max_hops,
+                    view=view,
+                    limit=limit,
+                    _scoped_done=True,
+                )
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         self._validate_view(view)
         if max_hops > self.settings.query_max_hops:
             raise QueryError("LIMIT_EXCEEDED", f"max_hops exceeds cap {self.settings.query_max_hops}")
@@ -1059,19 +1078,22 @@ class QueryService:
         view: str = "resolved",
         max_hops: int = 2,
         token_budget: int = 4000,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.get_context(
-                principal=principal,
-                question=question,
-                seed_entity_ids=seed_entity_ids,
-                view=view,
-                max_hops=max_hops,
-                token_budget=token_budget,
-            )
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.get_context(
+                    principal=principal,
+                    question=question,
+                    seed_entity_ids=seed_entity_ids,
+                    view=view,
+                    max_hops=max_hops,
+                    token_budget=token_budget,
+                    _scoped_done=True,
+                )
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         self._validate_view(view)
         if token_budget > self.settings.query_max_token_budget:
             raise QueryError(
@@ -1180,19 +1202,22 @@ class QueryService:
         view: str = "resolved",
         limit: int = 50,
         raw_query: str | None = None,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.run_graph_query(
-                principal=principal,
-                template=template,
-                params=params,
-                view=view,
-                limit=limit,
-                raw_query=raw_query,
-            )
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.run_graph_query(
+                    principal=principal,
+                    template=template,
+                    params=params,
+                    view=view,
+                    limit=limit,
+                    raw_query=raw_query,
+                    _scoped_done=True,
+                )
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         self._validate_view(view)
         capped_limit = min(max(1, limit), 200)
         principals = self._principals_set(principal)
@@ -1292,16 +1317,19 @@ class QueryService:
         principal: VerifiedPrincipal,
         target_id: str,
         target_kind: str,
+        _scoped_done: bool = False,
     ) -> QueryEnvelope:
-        scoped = self._scoped(principal)
-        if scoped is not self:
-            return scoped.explain_provenance(
-                principal=principal,
-                target_id=target_id,
-                target_kind=target_kind,
-            )
+        if not _scoped_done:
+            self._check_rate_limit(principal)
+            scoped = self._scoped(principal)
+            if scoped is not self:
+                return scoped.explain_provenance(
+                    principal=principal,
+                    target_id=target_id,
+                    target_kind=target_kind,
+                    _scoped_done=True,
+                )
         t0 = time.monotonic()
-        self._check_rate_limit(principal)
         principals = self._principals_set(principal)
 
         if target_kind not in {"entity", "edge", "mention", "chunk"}:
@@ -1354,8 +1382,13 @@ class QueryService:
                 dec = self.store.decisions.get(m["decision_id"]) if (m and isinstance(m.get("decision_id"), str)) else None
             if m is not None:
                 c = self.lancedb.get_chunk(m["chunk_id"])
-                target_visible = linked_v is None or self._visible_vertex(linked_v, principals)
-                if c is not None and (set(c.allowed_principals) & principals) and target_visible:
+                linked_id = m.get("linked_node_id")
+                target_visible = (not linked_id) or (
+                    linked_v is not None and self._visible_vertex(linked_v, principals)
+                )
+                mention_acls = m.get("allowed_principals")
+                mention_visible = (not mention_acls) or bool(set(mention_acls) & principals)
+                if c is not None and (set(c.allowed_principals) & principals) and mention_visible and target_visible:
                     decided_by = dec["decided_by"] if dec else "extraction"
                     if isinstance(decided_by, str) and decided_by.startswith("human:"):
                         decided_by = "human"

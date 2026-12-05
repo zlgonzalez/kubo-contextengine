@@ -96,6 +96,11 @@ def _arrow_value_to_sqlite(val: Any) -> Any:
     return json.dumps(val, default=str)
 
 
+_BLOCKED_SQLITE_FUNCS = frozenset(
+    {"zeroblob", "randomblob", "load_extension", "sqlite_version", "sqlite_source_id"}
+)
+
+
 def _readonly_sqlite_authorizer(
     action: int,
     arg1: str | None,
@@ -103,7 +108,9 @@ def _readonly_sqlite_authorizer(
     dbname: str | None,
     source: str | None,
 ) -> int:
-    _ = (arg1, arg2, dbname, source)
+    _ = (arg1, dbname, source)
+    if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() in _BLOCKED_SQLITE_FUNCS:
+        return sqlite3.SQLITE_DENY
     if action in _ALLOWED_SQLITE_ACTIONS:
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY

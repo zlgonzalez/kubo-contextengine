@@ -61,7 +61,7 @@ class ContextRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     seed_entity_ids: list[str] | None = Field(default=None, max_length=50)
     view: str = "resolved"
-    max_hops: int = 2
+    max_hops: int = Field(default=2, ge=1, le=3)
     token_budget: int = 4000
 
 
@@ -191,10 +191,10 @@ def create_http_app(
         mentions_limit: int = 10,
         principal: VerifiedPrincipal = Depends(require_principal),
     ) -> dict[str, Any]:
-        if mentions_limit < 1 or mentions_limit > 100:
+        if mentions_limit < 1 or mentions_limit > 50:
             raise QueryError(
                 "INVALID_QUERY",
-                f"mentions_limit={mentions_limit} must be between 1 and 100",
+                f"mentions_limit={mentions_limit} must be between 1 and 50",
             )
         return service.get_entity(
             principal=principal, entity_id=entity_id, view=view, mentions_limit=mentions_limit

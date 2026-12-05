@@ -82,7 +82,17 @@ class AgeGraphClient:
         """Set transaction-local search_path (no pooled-session pollution, no superuser LOAD)."""
         cursor.execute('SET LOCAL search_path = ag_catalog, "$user", public')
 
-    def ensure_vlabel(self, cursor: Any, label: str) -> None:
+    def mark_ensured(
+        self, *, vlabels: set[str] | None = None, elabels: set[str] | None = None
+    ) -> None:
+        """Record labels in cache ONLY after the enclosing DDL transaction commits (SYS-02)."""
+        with self._label_lock:
+            if vlabels:
+                self._ensured_vlabels.update(vlabels)
+            if elabels:
+                self._ensured_elabels.update(elabels)
+
+    def ensure_vlabel(self, cursor: Any, label: str, *, update_cache: bool = True) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="vertex label")
         with self._label_lock:
             if safe_label in self._ensured_vlabels:
@@ -117,10 +127,11 @@ class AgeGraphClient:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
                 raise
-        with self._label_lock:
-            self._ensured_vlabels.add(safe_label)
+        if update_cache:
+            with self._label_lock:
+                self._ensured_vlabels.add(safe_label)
 
-    def ensure_elabel(self, cursor: Any, label: str) -> None:
+    def ensure_elabel(self, cursor: Any, label: str, *, update_cache: bool = True) -> None:
         safe_label = validate_identifier(label, VALID_LABEL_RE, kind="edge label")
         with self._label_lock:
             if safe_label in self._ensured_elabels:
@@ -155,8 +166,9 @@ class AgeGraphClient:
             sqlstate = getattr(exc, "sqlstate", None)
             if sqlstate not in {"42P07", "23505", "42710", "42P01", "42883"}:
                 raise
-        with self._label_lock:
-            self._ensured_elabels.add(safe_label)
+        if update_cache:
+            with self._label_lock:
+                self._ensured_elabels.add(safe_label)
 
     def execute_cypher(
         self,

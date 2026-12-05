@@ -494,9 +494,10 @@ class PostgresBackedStore(InMemoryStore):
         if unseen_v or unseen_e:
             with self.db.rw_connection() as ddl_conn, ddl_conn.transaction(), ddl_conn.cursor() as ddl_cur:
                 for lbl in sorted(unseen_v):
-                    self.age_client.ensure_vlabel(ddl_cur, lbl)
+                    self.age_client.ensure_vlabel(ddl_cur, lbl, update_cache=False)
                 for lbl in sorted(unseen_e):
-                    self.age_client.ensure_elabel(ddl_cur, lbl)
+                    self.age_client.ensure_elabel(ddl_cur, lbl, update_cache=False)
+            self.age_client.mark_ensured(vlabels=unseen_v, elabels=unseen_e)
 
         with self.lock:
             node_labels: dict[str, str] = {
