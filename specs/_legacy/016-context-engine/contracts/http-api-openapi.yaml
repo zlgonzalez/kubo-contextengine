@@ -1,0 +1,167 @@
+openapi: 3.1.0
+info:
+  title: Kubo Context Engine Query API
+  version: 0.1.0
+  description: >
+    Read-only HTTP/JSON API mirroring the MCP agent query tools. Every `/v1/*`
+    endpoint requires a verified end-user OIDC Bearer JWT (FR-058) and enforces
+    source-level ACL pushdown (FR-046).
+servers:
+  - url: http://localhost:8080
+security:
+  - BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ViewMode:
+      type: string
+      enum: [raw, resolved]
+      default: resolved
+    Citation:
+      type: object
+      required: [citation_id, source_system, source_uri, origin]
+      properties:
+        citation_id: { type: string }
+        source_system: { type: string }
+        source_uri: { type: string }
+        title: { type: string }
+        source_modified_at: { type: string, format: date-time }
+        chunk_index: { type: integer, nullable: true }
+        origin: { type: string, enum: [mapped, extracted, linkage] }
+        mapping_id: { type: string, nullable: true }
+        extraction_version: { type: string, nullable: true }
+        linkage_decision_id: { type: string, nullable: true }
+        confidence: { type: number, nullable: true }
+    Envelope:
+      type: object
+      required: [data, view, citations, freshness, truncated, warnings]
+      properties:
+        data: { type: object }
+        view: { $ref: '#/components/schemas/ViewMode' }
+        citations:
+          type: array
+          items: { $ref: '#/components/schemas/Citation' }
+        freshness:
+          type: object
+          additionalProperties: { type: string, format: date-time }
+        truncated: { type: boolean }
+        warnings:
+          type: array
+          items: { type: string }
+        next_hint: { type: string, nullable: true }
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [UNKNOWN_ENTITY_TYPE, AMBIGUOUS_ENTITY, LIMIT_EXCEEDED, FORBIDDEN, TIMEOUT, INVALID_QUERY]
+            message: { type: string }
+            hint: { type: string, nullable: true }
+            candidates: { type: array, items: { type: object } }
+paths:
+  /healthz:
+    get:
+      security: []
+      summary: Liveness and readiness check (PostgreSQL AGE + LanceDB)
+      responses:
+        '200': { description: Healthy }
+  /metrics:
+    get:
+      security: []
+      summary: Prometheus metrics endpoint
+      responses:
+        '200': { description: Prometheus text format }
+  /v1/ontology:
+    get:
+      summary: Describe active ontology, sources, and freshness
+      responses:
+        '200': { description: Ontology description, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+        '401': { description: Missing or invalid credential }
+  /v1/search:
+    post:
+      summary: Hybrid search over unstructured chunks
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query: { type: string }
+                source_types: { type: array, items: { type: string } }
+                entity_ids: { type: array, items: { type: string } }
+                entity_type: { type: string }
+                owner: { type: string }
+                time_from: { type: string, format: date-time }
+                time_to: { type: string, format: date-time }
+                view: { $ref: '#/components/schemas/ViewMode' }
+                limit: { type: integer, minimum: 1, maximum: 50, default: 10 }
+                cursor: { type: string, nullable: true }
+      responses:
+        '200': { description: Search results, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+        '400': { description: Validation error, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+  /v1/entities/search:
+    post:
+      summary: Lookup/fuzzy-search entities by type, key, name, alias, or attributes
+      responses:
+        '200': { description: Matching entities, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/entities/{entity_id}:
+    get:
+      summary: Get entity details, cluster members, relationship counts, and mentions
+      parameters:
+        - name: entity_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: view
+          in: query
+          schema: { $ref: '#/components/schemas/ViewMode' }
+        - name: mentions_limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        '200': { description: Entity detail, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/graph/neighbors:
+    post:
+      summary: Bounded multi-hop neighbor traversal
+      responses:
+        '200': { description: Subgraph neighbors, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/graph/paths:
+    post:
+      summary: Shortest path(s) between two entities
+      responses:
+        '200': { description: Paths found, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/context:
+    post:
+      summary: Assemble ranked, token-budgeted GraphRAG context bundle
+      responses:
+        '200': { description: Context bundle, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/graph/query:
+    post:
+      summary: Run bounded parameterized graph query template
+      responses:
+        '200': { description: Tabular aggregate/filter results, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }
+  /v1/provenance/{target_kind}/{target_id}:
+    get:
+      summary: Explain provenance of an entity, edge, mention, or chunk
+      parameters:
+        - name: target_kind
+          in: path
+          required: true
+          schema: { type: string, enum: [entity, edge, mention, chunk] }
+        - name: target_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Provenance detail, content: { application/json: { schema: { $ref: '#/components/schemas/Envelope' } } } }

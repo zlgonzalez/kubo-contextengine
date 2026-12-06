@@ -1,0 +1,20 @@
+name: Customer
+key_fields: [customer_id]
+aliases: [Client, Account]
+extraction_guidance: "Companies or organizations that purchase or use our products."
+examples: ["Acme Corp", "Acme"]
+attributes:
+  - name: customer_id
+    type: string
+    required: true
+  - name: name
+    type: string
+    required: true
+  - name: tier
+    type: string
+    required: false
+survivorship:
+  default_strategy: mapped_first
+  source_order: [iceberg, gdrive, extracted]
+  overrides:
+    tier: most_recent

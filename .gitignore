@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Agents
+.agents
+.agent
+.review-reports/
+
+.env.*
+!.env.example
+data/
+
+# Secret hygiene & local CocoIndex state (HYG-02)
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+.cocoindex/
